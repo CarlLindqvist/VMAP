@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"strconv"
+	"unicode/utf8"
 	"unsafe"
 )
 
@@ -16,24 +17,41 @@ func byteStr(b []byte) string {
 	return unsafe.String(unsafe.SliceData(b), len(b))
 }
 
-// decodeXMLStr converts XML text bytes to a Go string, decoding entities.
-// Zero-copy when no entities are present.
-func decodeXMLStr(b []byte) string {
-	if len(b) == 0 {
-		return ""
-	}
-	if bytes.IndexByte(b, '&') < 0 {
-		return byteStr(b)
-	}
-	cp := make([]byte, len(b))
-	copy(cp, b)
-	return string(xmlStringToString(cp))
-}
+// Decoded text is collected in chunks that the returned strings point into.
+// The first chunk is small and each new one is twice as large, up to the limit.
+const (
+	minTextChunk = 1 << 10
+	maxTextChunk = 32 << 10
+)
+
+// nameEnd marks the bytes that end a tag name. prefixEnd marks ':' as well,
+// which ends a namespace prefix.
+var (
+	nameEnd   = [256]bool{' ': true, '>': true, '/': true, '\t': true, '\n': true, '\r': true}
+	prefixEnd = [256]bool{' ': true, '>': true, '/': true, '\t': true, '\n': true, '\r': true, ':': true}
+)
+
+// The delimiters of a CDATA section.
+const cdataOpen = "<![CDATA["
+
+var cdataClose = []byte("]]>")
 
 // scan is a minimal byte scanner for VMAP/VAST XML.
 type scan struct {
 	data []byte
 	pos  int
+
+	// afterTag is the index right after the '>' of the start tag that next
+	// returned last. It is 0 when there is no such tag: before the first
+	// call to next, after an end tag, after a tag without '>', and once
+	// endAttrs has moved past the attributes.
+	afterTag int
+
+	// decoded is the current chunk of decoded text. Returned strings point
+	// into it, so it is only appended to within its capacity, and a full
+	// chunk is replaced by a new one.
+	decoded   []byte
+	nextChunk int
 }
 
 // next finds the next XML tag. Returns the tag name as a slice of the
@@ -41,109 +59,130 @@ type scan struct {
 // After return, pos is right after the tag name (before attrs and '>').
 // For end tags, pos is advanced past '>'.
 func (s *scan) next() (name []byte, isEnd, selfClose bool) {
+	data := s.data
+	s.afterTag = 0
 	for {
-		i := bytes.IndexByte(s.data[s.pos:], '<')
+		i := bytes.IndexByte(data[s.pos:], '<')
 		if i < 0 {
-			s.pos = len(s.data)
+			s.pos = len(data)
 			return nil, false, false
 		}
-		s.pos += i + 1
-		if s.pos >= len(s.data) {
+		p := s.pos + i + 1
+		s.pos = p
+		if p >= len(data) {
 			return nil, false, false
 		}
 
-		c := s.data[s.pos]
+		c := data[p]
 		if c == '?' || c == '!' {
-			j := bytes.IndexByte(s.data[s.pos:], '>')
+			j := bytes.IndexByte(data[p:], '>')
 			if j < 0 {
-				s.pos = len(s.data)
+				s.pos = len(data)
 				return nil, false, false
 			}
-			s.pos += j + 1
+			s.pos = p + j + 1
 			continue
 		}
 
 		if c == '/' {
 			isEnd = true
-			s.pos++
+			p++
 		}
 
-		start := s.pos
-		for s.pos < len(s.data) {
-			c = s.data[s.pos]
-			if c == ' ' || c == '>' || c == '/' || c == '\t' || c == '\n' || c == '\r' {
-				break
-			}
-			s.pos++
+		// The name runs to the first byte that ends it. A namespace prefix
+		// (e.g. "vmap:" in "vmap:VMAP") is left out: the name starts after
+		// the first ':'.
+		start := p
+		for p < len(data) && !prefixEnd[data[p]] {
+			p++
 		}
-		name = s.data[start:s.pos]
-		// Strip namespace prefix (e.g., "vmap:VMAP" -> "VMAP")
-		if colon := bytes.IndexByte(name, ':'); colon >= 0 {
-			name = name[colon+1:]
+		if p < len(data) && data[p] == ':' {
+			p++
+			start = p
+			for p < len(data) && !nameEnd[data[p]] {
+				p++
+			}
+		}
+		name = data[start:p]
+
+		// Most tags end right after the name, which saves a search for '>'.
+		gt := p
+		if p >= len(data) || data[p] != '>' {
+			j := bytes.IndexByte(data[p:], '>')
+			if j < 0 {
+				s.pos = p
+				return name, isEnd, false
+			}
+			gt = p + j
 		}
 
 		if isEnd {
-			j := bytes.IndexByte(s.data[s.pos:], '>')
-			if j >= 0 {
-				s.pos += j + 1
-			}
+			s.pos = gt + 1
 			return name, true, false
 		}
-
-		j := bytes.IndexByte(s.data[s.pos:], '>')
-		if j >= 0 && j > 0 && s.data[s.pos+j-1] == '/' {
-			selfClose = true
-		}
-		return name, false, selfClose
+		s.pos = p
+		s.afterTag = gt + 1
+		return name, false, gt > p && data[gt-1] == '/'
 	}
 }
 
 // attr finds the value of the named attribute in the current tag,
 // matching on the local name (after any namespace prefix).
-// Must be called after next() and before endAttrs().
+// Must be called after next() and before endAttrs(). There is no value
+// after an end tag or after endAttrs.
+//
+// A match is name="value" right after a space or, for a prefixed attribute
+// such as xmlns:vmap, right after ':'. The first match after a space wins
+// over any match after ':'.
 func (s *scan) attr(name string) []byte {
-	gt := bytes.IndexByte(s.data[s.pos:], '>')
-	if gt < 0 {
+	if s.afterTag == 0 {
 		return nil
 	}
-	end := s.pos + gt
-	region := s.data[s.pos:end]
+	region := s.data[s.pos : s.afterTag-1]
 
-	// Try ' name="' (no namespace prefix)
-	var buf [64]byte
-	buf[0] = ' '
-	n := 1 + copy(buf[1:], name)
-	buf[n] = '='
-	buf[n+1] = '"'
-
-	i := bytes.Index(region, buf[:n+2])
-	if i >= 0 {
-		valStart := i + n + 2
-		valEnd := bytes.IndexByte(region[valStart:], '"')
-		if valEnd >= 0 {
-			return s.data[s.pos+valStart : s.pos+valStart+valEnd]
+	var prefixed []byte
+	hasPrefixed := false
+	// A match needs one byte before it, so the search starts at 1. Searching
+	// for the first byte of the name skips indentation quickly.
+	for from := 1; from < len(region); {
+		i := bytes.IndexByte(region[from:], name[0])
+		if i < 0 {
+			break
 		}
-	}
-
-	// Try ':name="' (namespace-prefixed, e.g. xmlns:vmap="...")
-	buf[0] = ':'
-	i = bytes.Index(region, buf[:n+2])
-	if i >= 0 {
-		valStart := i + n + 2
-		valEnd := bytes.IndexByte(region[valStart:], '"')
-		if valEnd >= 0 {
-			return s.data[s.pos+valStart : s.pos+valStart+valEnd]
+		at := from + i
+		from = at + 1
+		end := at + len(name)
+		if end+2 > len(region) {
+			break
 		}
+		if region[end] != '=' || region[end+1] != '"' || string(region[at:end]) != name {
+			continue
+		}
+		before := region[at-1]
+		if before != ' ' && (before != ':' || hasPrefixed) {
+			continue
+		}
+		// Without a closing quote there is no value, and no later match
+		// either, since a match contains a quote.
+		closing := bytes.IndexByte(region[end+2:], '"')
+		if closing < 0 {
+			break
+		}
+		value := region[end+2 : end+2+closing]
+		if before == ' ' {
+			return value
+		}
+		prefixed, hasPrefixed = value, true
 	}
-
-	return nil
+	return prefixed
 }
 
-// endAttrs advances past the '>' of the current start tag.
+// endAttrs advances past the '>' of the current start tag. It does nothing
+// after an end tag or when called again.
 func (s *scan) endAttrs() {
-	j := bytes.IndexByte(s.data[s.pos:], '>')
-	if j >= 0 {
-		s.pos += j + 1
+	if s.afterTag > 0 {
+		s.pos = s.afterTag
+		s.afterTag = 0
 	}
 }
 
@@ -160,11 +199,9 @@ func (s *scan) text() (content []byte, wasCDATA bool) {
 		p++
 	}
 
-	const cdataOpen = "<![CDATA["
-	const cdataClose = "]]>"
 	if p+len(cdataOpen) <= len(s.data) && string(s.data[p:p+len(cdataOpen)]) == cdataOpen {
 		start := p + len(cdataOpen)
-		end := bytes.Index(s.data[start:], []byte(cdataClose))
+		end := bytes.Index(s.data[start:], cdataClose)
 		if end < 0 {
 			return nil, false
 		}
@@ -193,7 +230,129 @@ func (s *scan) textStr() string {
 	if wasCDATA {
 		return byteStr(content)
 	}
-	return decodeXMLStr(content)
+	return s.decode(content)
+}
+
+// decode converts XML text bytes to a Go string, decoding entities the way
+// xmlStringToString does. Zero-copy when no entities are present.
+func (s *scan) decode(b []byte) string {
+	amp := bytes.IndexByte(b, '&')
+	if amp < 0 {
+		return byteStr(b)
+	}
+
+	// Decoding never makes text longer, so len(b) bytes are always enough.
+	if cap(s.decoded)-len(s.decoded) < len(b) {
+		s.newChunk(len(b))
+	}
+	used := len(s.decoded)
+	free := cap(s.decoded) - used
+	dst := s.decoded[used:used]
+	for amp >= 0 {
+		dst = append(dst, b[:amp]...)
+		b = b[amp+1:]
+
+		// "&amp;" is by far the most common reference in URLs.
+		if len(b) >= 4 && b[0] == 'a' && b[1] == 'm' && b[2] == 'p' && b[3] == ';' {
+			dst = append(dst, '&')
+			b = b[4:]
+		} else {
+			// The reference runs to the next ';', or to the end without one.
+			ref := b
+			if semi := indexSemicolon(b); semi >= 0 {
+				ref, b = b[:semi], b[semi+1:]
+			} else {
+				b = nil
+			}
+			dst = utf8.AppendRune(dst, entity(ref))
+		}
+		amp = bytes.IndexByte(b, '&')
+	}
+	dst = append(dst, b...)
+
+	// Reserve the bytes that were written, so that the next text goes after
+	// them. Decoded text is never longer than its source, so it always fits
+	// in the room made above. The check keeps the chunk intact even if that
+	// rule were ever broken: the text would then be in an allocation of its
+	// own.
+	if len(dst) <= free {
+		s.decoded = s.decoded[:used+len(dst)]
+	}
+	return byteStr(dst)
+}
+
+// indexSemicolon is bytes.IndexByte(b, ';') with a shortcut for the usual
+// case of a short reference.
+func indexSemicolon(b []byte) int {
+	const short = 8
+	for i := 0; i < len(b) && i < short; i++ {
+		if b[i] == ';' {
+			return i
+		}
+	}
+	if len(b) <= short {
+		return -1
+	}
+	if i := bytes.IndexByte(b[short:], ';'); i >= 0 {
+		return short + i
+	}
+	return -1
+}
+
+// newChunk starts a text chunk with room for at least need bytes.
+func (s *scan) newChunk(need int) {
+	size := max(s.nextChunk, minTextChunk)
+	s.nextChunk = min(2*size, maxTextChunk)
+
+	// All text still to come is no longer than need plus the rest of the input.
+	size = min(size, need+len(s.data)-s.pos)
+	s.decoded = make([]byte, 0, max(size, need))
+}
+
+// entity returns the character for the reference between '&' and ';'.
+func entity(ref []byte) rune {
+	switch string(ref) {
+	case "amp":
+		return '&'
+	case "lt":
+		return '<'
+	case "gt":
+		return '>'
+	case "apos":
+		return '\''
+	case "quot":
+		return '"'
+	}
+	if n := len(ref); n > 2 && n <= 8 && ref[0] == '#' && ref[1] == 'x' {
+		// "#x" and up to six hexadecimal digits, which cannot overflow.
+		var r rune
+		for _, c := range ref[2:] {
+			switch {
+			case '0' <= c && c <= '9':
+				r = r<<4 | rune(c-'0')
+			case 'a' <= c && c <= 'f':
+				r = r<<4 | rune(c-'a'+10)
+			case 'A' <= c && c <= 'F':
+				r = r<<4 | rune(c-'A'+10)
+			default:
+				return entitySlow(ref)
+			}
+		}
+		return r
+	}
+	return entitySlow(ref)
+}
+
+// entitySlow handles every reference that entity has no shortcut for, with
+// the rules of xmlStringToString: '#' and 'x' are dropped wherever they are.
+func entitySlow(ref []byte) rune {
+	code := make([]byte, 0, 16)
+	for _, c := range ref {
+		if c != '#' && c != 'x' {
+			code = append(code, c)
+		}
+	}
+	return decodeSpecialCharacterFromHexCode(code)
 }
 
 // --- Top-level decoders ---
@@ -201,6 +360,13 @@ func (s *scan) textStr() string {
 // DecodeVmapScan decodes a VMAP document using direct byte scanning.
 // String fields in the returned struct may reference the input slice;
 // the input must not be modified while the result is in use.
+//
+// Strings that had entities reference buffers of decoded text instead, which
+// several strings share and which are never written again. The fields of
+// the result can be replaced freely. A string that is kept after the result
+// is dropped keeps the whole input or its buffer alive (up to 32 KiB, or the
+// size of the text if that is larger), so clone the ones that are kept for
+// long.
 func DecodeVmapScan(input []byte) (VMAP, error) {
 	var vmap VMAP
 	s := scan{data: input}
@@ -239,6 +405,8 @@ func DecodeVmapScan(input []byte) (VMAP, error) {
 }
 
 // DecodeVastScan decodes a VAST document using direct byte scanning.
+// The returned strings reference the input and shared buffers in the same
+// way as those of DecodeVmapScan.
 func DecodeVastScan(input []byte) (VAST, error) {
 	var vast VAST
 	s := scan{data: input}
@@ -487,8 +655,8 @@ func scanCreative(s *scan) Creative {
 				if wasCDATA || bytes.IndexByte(content, '&') < 0 {
 					_ = c.Linear.Duration.UnmarshalText(content)
 				} else {
-					cp := make([]byte, len(content))
-					copy(cp, content)
+					var buf [64]byte
+					cp := append(buf[:0], content...)
 					_ = c.Linear.Duration.UnmarshalText(xmlStringToString(cp))
 				}
 			}
