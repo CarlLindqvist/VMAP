@@ -186,8 +186,10 @@ func (s *scan) endAttrs() {
 	}
 }
 
-// text extracts text or CDATA content from the current position until the
-// next '<'. Returns the raw bytes and whether it was CDATA.
+// text extracts the text at the current position: the content of a CDATA
+// section, or else what stands before the next '<'. Returns the raw bytes,
+// without the white space around them, and whether it was CDATA: nothing in
+// a CDATA section is decoded. White space alone gives nil.
 func (s *scan) text() (content []byte, wasCDATA bool) {
 	if s.pos >= len(s.data) {
 		return nil, false
@@ -206,7 +208,7 @@ func (s *scan) text() (content []byte, wasCDATA bool) {
 			return nil, false
 		}
 		s.pos = start + end + len(cdataClose)
-		return s.data[start : start+end], true
+		return bytes.TrimSpace(s.data[start : start+end]), true
 	}
 
 	i := bytes.IndexByte(s.data[s.pos:], '<')

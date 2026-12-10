@@ -501,7 +501,7 @@ func TestScanDecodeEveryField(t *testing.T) {
 			Sequence: 2,
 			InLine: &InLine{
 				AdSystem:   "sys & tem",
-				AdTitle:    " title ",
+				AdTitle:    "title",
 				Impression: []Impression{{Id: "i", Text: "u?a=1&b=2"}},
 				Creatives: []Creative{{
 					Id:            "c",
