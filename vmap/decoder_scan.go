@@ -45,10 +45,19 @@ var (
 // eightSpaces is what eight bytes of indentation read as.
 const eightSpaces = 0x2020202020202020
 
-// The delimiters of a CDATA section.
-const cdataOpen = "<![CDATA["
+// The start of a CDATA section and of a comment.
+const (
+	cdataOpen   = "<![CDATA["
+	commentOpen = "<!--"
+)
 
-var cdataClose = []byte("]]>")
+// What ends a CDATA section, a comment, and a processing instruction or a
+// declaration.
+var (
+	cdataClose   = []byte("]]>")
+	commentClose = []byte("-->")
+	otherClose   = []byte(">")
+)
 
 // attrSpan locates one attribute of a start tag in the input.
 type attrSpan struct {
@@ -84,6 +93,10 @@ type scan struct {
 	nAttrs   int
 	attrMore []attrSpan
 
+	// gt is the result of the last search for the '>' of a tag: its index,
+	// or len(data) if there was none.
+	gt int
+
 	// decoded is the current chunk of decoded text. Returned strings point
 	// into it, so it is only appended to within its capacity, and a full
 	// chunk is replaced by a new one.
@@ -97,6 +110,8 @@ type scan struct {
 // For end tags, pos is advanced past '>'.
 //
 // A start tag ends at the first '>' that is not inside an attribute value.
+// Comments, CDATA sections, processing instructions and declarations are not
+// tags: next goes past them, see markupEnd.
 func (s *scan) next() (name []byte, isEnd, selfClose bool) {
 	data := s.data
 	if s.readTo > s.pos {
@@ -119,12 +134,7 @@ func (s *scan) next() (name []byte, isEnd, selfClose bool) {
 
 		c := data[p]
 		if c == '?' || c == '!' {
-			j := bytes.IndexByte(data[p:], '>')
-			if j < 0 {
-				s.pos = len(data)
-				return nil, false, false
-			}
-			s.pos = p + j + 1
+			s.pos = markupEnd(data, p)
 			continue
 		}
 
@@ -152,12 +162,23 @@ func (s *scan) next() (name []byte, isEnd, selfClose bool) {
 		// Most tags end right after the name, which saves a search for '>'.
 		gt := p
 		if p >= len(data) || data[p] != '>' {
-			j := bytes.IndexByte(data[p:], '>')
-			if j < 0 {
+			// The scanner only moves forward, so the '>' that the last search
+			// found is the first one from here as well, unless it is behind.
+			// Without that, a document of tags that are not closed would be
+			// searched to its end once for each tag. Before the first search
+			// s.gt is 0, which is behind: p is past a '<'.
+			gt = s.gt
+			if gt < p {
+				gt = len(data)
+				if j := bytes.IndexByte(data[p:], '>'); j >= 0 {
+					gt = p + j
+				}
+				s.gt = gt
+			}
+			if gt == len(data) {
 				s.pos = p
 				return name, isEnd, false
 			}
-			gt = p + j
 		}
 
 		if isEnd {
@@ -171,6 +192,35 @@ func (s *scan) next() (name []byte, isEnd, selfClose bool) {
 		s.afterTag = gt + 1
 		return name, false, selfClose
 	}
+}
+
+// markupEnd returns the index after the comment, CDATA section, processing
+// instruction or declaration whose '<' is right before p. That is len(data)
+// if it does not end: nothing after it is read then.
+//
+// A comment ends at "-->" and a CDATA section at "]]>". Both can have '<' and
+// '>' in them, and none of that is markup. Anything else, such as the XML
+// declaration or a DOCTYPE, ends at the first '>'.
+func markupEnd(data []byte, p int) int {
+	closing := otherClose
+	switch {
+	case hasPrefix(data[p-1:], commentOpen):
+		p += len(commentOpen) - 1
+		closing = commentClose
+	case hasPrefix(data[p-1:], cdataOpen):
+		p += len(cdataOpen) - 1
+		closing = cdataClose
+	}
+	i := bytes.Index(data[p:], closing)
+	if i < 0 {
+		return len(data)
+	}
+	return p + i + len(closing)
+}
+
+// hasPrefix reports whether b starts with prefix.
+func hasPrefix(b []byte, prefix string) bool {
+	return len(b) >= len(prefix) && string(b[:len(prefix)]) == prefix
 }
 
 // scanAttrs reads the attributes of a start tag. i is the index right after

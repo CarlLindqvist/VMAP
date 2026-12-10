@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/xml"
 	"fmt"
+	"io"
 	"math/rand"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -317,19 +319,62 @@ func TestScanNext(t *testing.T) {
 		{`<a b="<c" d="x><e>`, "a:start@2 e:start@17"},
 		{`<a b="<c" d="x><e f="<g">`, "a:start@2 e:start@17"},
 
-		// Declarations, comments and processing instructions end at the first '>'.
+		// Processing instructions and declarations end at the first '>'.
 		{`<?xml version="1.0"?><a>`, "a:start@23"},
+		{`<?x y > z ?><a>`, "a:start@14"},
+		{`<?x > <a> ?><b>`, "a:start@8 b:start@14"},
+		{`<!DOCTYPE x><a>`, "a:start@14"},
+		{`<!DOCTYPE x [<!ENTITY y "z">]><a>`, "a:start@32"},
+		{`<![cdata[ > <a> ]]><b>`, "a:start@14 b:start@21"},
+		{`<!-><a>`, "a:start@6"},
+
+		// A comment ends at "-->", whatever is in it.
 		{`<!-- c --><a>`, "a:start@12"},
 		{`<!-- a > b --><c>`, "c:start@16"},
-		{`<!DOCTYPE x><a>`, "a:start@14"},
+		{`<!-- <a> --><b>`, "b:start@14"},
+		{`<!-- <a b="-->"><c>`, "c:start@18"},
+		{`<!----><a>`, "a:start@9"},
+		{`<!--><a>--><b>`, "b:start@13"},
+		{`<!---><a>--><b>`, "b:start@14"},
+		{`<!-- ]]> <a> --><b>`, "b:start@18"},
+		{`<!-- <![CDATA[ --><a>`, "a:start@20"},
+		{`<a><!-- </a> <b> --></a>`, "a:start@2 a:end@24"},
+
+		// A CDATA section ends at "]]>", whatever is in it.
 		{`<![CDATA[x]]><a>`, "a:start@15"},
+		{`<![CDATA[<a>]]><b>`, "b:start@17"},
+		{`<![CDATA[ a > b ]]><c>`, "c:start@21"},
+		{`<![CDATA[ ]] > ]> <a> ]]><b>`, "b:start@27"},
+		{`<![CDATA[]]><a>`, "a:start@14"},
+		{`<![CDATA[<a>]]]><b>`, "b:start@18"},
+		{`<![CDATA[ <!-- ]]><a>`, "a:start@20"},
+		{`<![CDATA[ --> <a> ]]><b>`, "b:start@23"},
+		{`<a><![CDATA[</a><b>]]></a>`, "a:start@2 a:end@26"},
+
+		// A comment or a CDATA section that does not end takes the rest.
+		{`<!-- <a>`, ""},
+		{`<!-- <a> -- ><b>`, ""},
+		{`<!-- <a> ]]><b>`, ""},
+		{`<!--><a>`, ""},
+		{`<![CDATA[ <a>`, ""},
+		{`<![CDATA[ <a> ]] ><b>`, ""},
+		{`<![CDATA[ <a> --><b>`, ""},
 
 		// The end of the input.
 		{``, ""},
 		{`text`, ""},
 		{`<`, ""},
+		{`<?`, ""},
 		{`<?xml`, ""},
+		{`<!`, ""},
+		{`<!x`, ""},
+		{`<!-`, ""},
 		{`<!--`, ""},
+		{`<!-->`, ""},
+		{`<![CDATA`, ""},
+		{`<![CDATA[`, ""},
+		{`<![CDATA[]]`, ""},
+		{`<a><!`, "a:start@2"},
 		{`<a`, "a:start@2"},
 		{`</a`, "a:end@3"},
 		{`<a b="c"`, "a:start@2"},
@@ -921,6 +966,225 @@ func FuzzScanAttrsMatchEncodingXML(f *testing.F) {
 	})
 }
 
+// tagSeen is a start or end tag of a document.
+type tagSeen struct {
+	kind string // "start", "empty" for a self-closing tag, or "end"
+	name string // without a namespace prefix
+	end  int    // the index after the tag
+}
+
+// xmlTags returns the tags of doc as encoding/xml reads them. inside says
+// whether a comment or a CDATA section of doc has a '>' before its end.
+//
+// ok is false if encoding/xml does not accept doc. It is also false for a
+// processing instruction or a declaration with a '<' or a '>' inside, which
+// the scanner ends at the first '>'.
+func xmlTags(doc string) (tags []tagSeen, inside, ok bool) {
+	// The scanner leaves out what is before the first ':' of a name.
+	local := func(name xml.Name) string {
+		written := name.Local
+		if name.Space != "" {
+			written = name.Space + ":" + name.Local
+		}
+		_, after, found := strings.Cut(written, ":")
+		if !found {
+			return written
+		}
+		return after
+	}
+	d := xml.NewDecoder(strings.NewReader(doc))
+	for {
+		start := int(d.InputOffset())
+		tok, err := d.RawToken()
+		if err == io.EOF {
+			return tags, inside, true
+		}
+		if err != nil {
+			return nil, false, false
+		}
+		end := int(d.InputOffset())
+		raw := doc[start:end]
+		switch tok := tok.(type) {
+		case xml.StartElement:
+			tags = append(tags, tagSeen{"start", local(tok.Name), end})
+		case xml.EndElement:
+			// The end of a self-closing tag comes without reading any further.
+			if start == end {
+				tags[len(tags)-1].kind = "empty"
+				continue
+			}
+			tags = append(tags, tagSeen{"end", local(tok.Name), end})
+		case xml.ProcInst, xml.Directive:
+			if strings.Count(raw, "<") != 1 || strings.Count(raw, ">") != 1 {
+				return nil, false, false
+			}
+		case xml.Comment:
+			inside = inside || strings.Count(raw, ">") > 1
+		case xml.CharData:
+			inside = inside || strings.HasPrefix(raw, cdataOpen) && strings.Count(raw, ">") > 1
+		}
+	}
+}
+
+// scanTags returns the tags of doc as the scanner reads them. endAttrs says
+// whether it moves past the attributes of each start tag, as the decoder does
+// for the elements it reads. Otherwise it goes on right after the name, as
+// the decoder does for the elements it skips.
+func scanTags(t *testing.T, doc string, endAttrs bool) []tagSeen {
+	t.Helper()
+	s := scan{data: []byte(doc)}
+	var tags []tagSeen
+	for {
+		name, isEnd, selfClose := s.next()
+		if name == nil {
+			return tags
+		}
+		// A tag is at least two bytes.
+		if len(tags) > len(doc) {
+			t.Fatalf("%d tags in the %d bytes of %q", len(tags), len(doc), doc)
+		}
+		switch {
+		case isEnd:
+			tags = append(tags, tagSeen{"end", string(name), s.pos})
+		case selfClose:
+			tags = append(tags, tagSeen{"empty", string(name), s.afterTag})
+		default:
+			tags = append(tags, tagSeen{"start", string(name), s.afterTag})
+		}
+		if endAttrs {
+			s.endAttrs()
+		}
+	}
+}
+
+// checkTags compares the tags that the scanner reads in doc with those of
+// encoding/xml, if that accepts doc. It reports whether it does, and whether
+// a comment or a CDATA section of doc has a '>' before its end.
+func checkTags(t *testing.T, doc string) (accepted, inside bool) {
+	t.Helper()
+	want, inside, accepted := xmlTags(doc)
+	for _, endAttrs := range []bool{true, false} {
+		// The scanner reads every document to its end, accepted or not.
+		got := scanTags(t, doc, endAttrs)
+		if accepted && !slices.Equal(got, want) {
+			t.Errorf("%q, moving past attributes %v:\n got %v\nwant %v", doc, endAttrs, got, want)
+		}
+	}
+	return accepted, inside
+}
+
+var tagSeeds = []string{
+	`<a><b c="d"/></a>`, `<ns:a></ns:a>`, `<a b="c>d" e='f'>text</a>`, `<?xml version="1.0"?><a/>`, `<!DOCTYPE a><a/>`,
+	`<a><!-- c --></a>`, `<a><!-- <b> --></a>`, `<a><!-- > </a> <b c="--> --></a>`, `<!----><a/>`, `<!---><a/>-->`,
+	`<a><![CDATA[x]]></a>`, `<a><![CDATA[<b>]]></a>`, `<a><![CDATA[ ]] > ]> </a> <!-- ]]></a>`, `<![CDATA[]]><a/>`,
+	`<a><![CDATA[<b>]]]></a>`, `<a>]]</a>`, `<a>--></a>`, `<a><!-- <b>`, `<a><![CDATA[ <b> ]] >`, `<a><!-><b>`,
+	`<a><?p <b> ?></a>`, `<!DOCTYPE a [<!ENTITY b "<c>">]><a/>`, `<:a></:a>`, `<a:></a:>`,
+}
+
+func TestScanTagsMatchEncodingXML(t *testing.T) {
+	for _, doc := range tagSeeds {
+		checkTags(t, doc)
+	}
+
+	tags := []string{
+		"<a>", "</a>", "<b/>", `<ns:c d="e>f">`, "</ns:c>", "<Tracking event='start'>", "</Tracking>",
+		`<g h="1" i='2' />`,
+	}
+	texts := []string{"x", " ", "\n", ">", "]]", "]>", "--", "-->", "&amp;"}
+	// What is put inside comments and CDATA sections.
+	contents := []string{
+		"x", " ", "\n", "<a>", "</a>", "<b c='d'/>", "<", ">", "-", "->", "--", "-->", "]", "]]", "]>", "]]>", "<!--",
+		"<![CDATA[", "<?", "?>", `"`, "'", "&", "!",
+	}
+	others := []string{`<?p q?>`, `<!DOCTYPE a>`, "<!--", "-->", "<![CDATA[", "]]>", "<", "<?", "<!", "&"}
+	rng := rand.New(rand.NewSource(4))
+	pick := func(from []string) string { return from[rng.Intn(len(from))] }
+
+	accepted, inside := 0, 0
+	const total = 200_000
+	for range total {
+		var doc strings.Builder
+		for n := 1 + rng.Intn(8); n > 0; n-- {
+			switch r := rng.Intn(20); {
+			case r < 7:
+				doc.WriteString(pick(tags))
+			case r < 10:
+				doc.WriteString(pick(texts))
+			case r < 19:
+				opening, closing := commentOpen, "-->"
+				if r < 14 {
+					opening, closing = cdataOpen, "]]>"
+				}
+				doc.WriteString(opening)
+				for m := rng.Intn(4); m > 0; m-- {
+					doc.WriteString(pick(contents))
+				}
+				doc.WriteString(closing)
+			default:
+				doc.WriteString(pick(others))
+			}
+		}
+		ok, has := checkTags(t, doc.String())
+		if ok {
+			accepted++
+		}
+		if ok && has {
+			inside++
+		}
+	}
+	// The comparison says something only if encoding/xml accepts many of the
+	// documents, and many of those have a '>' inside a comment or a CDATA
+	// section.
+	if accepted < total/2 || inside < total/4 {
+		t.Errorf("encoding/xml accepted %d of %d documents, %d with a '>' inside a comment or a CDATA section",
+			accepted, total, inside)
+	}
+}
+
+func FuzzScanTagsMatchEncodingXML(f *testing.F) {
+	for _, doc := range tagSeeds {
+		f.Add(doc)
+	}
+	f.Add(compactVast)
+	f.Fuzz(func(t *testing.T, doc string) {
+		checkTags(t, doc)
+	})
+}
+
+func TestScanNextOfTagsThatAreNotClosed(t *testing.T) {
+	// The search for the '>' of each of these tags goes to the end of the
+	// document. A million such searches take tens of seconds. Remembering
+	// where the search ended takes milliseconds.
+	const (
+		tags  = 1_000_000
+		limit = 5 * time.Second
+	)
+	for _, c := range []struct {
+		tag, last string
+		isEnd     bool
+	}{
+		{"<a ", "", false},  // no '>' at all
+		{"<a ", ">", false}, // one '>', at the end of the document
+		{"</a ", "", true},
+	} {
+		doc := append(bytes.Repeat([]byte(c.tag), tags), c.last...)
+		deadline := time.Now().Add(limit)
+		s := scan{data: doc}
+		for i := range tags {
+			name, isEnd, selfClose := s.next()
+			if string(name) != "a" || isEnd != c.isEnd || selfClose {
+				t.Fatalf("%q, tag %d: %q, end tag %v, self-closing %v", c.tag+c.last, i, name, isEnd, selfClose)
+			}
+			if i%1024 == 0 && time.Now().After(deadline) {
+				t.Fatalf("%q: read %d of %d tags in %v", c.tag+c.last, i, tags, limit)
+			}
+		}
+		if name, _, _ := s.next(); name != nil {
+			t.Fatalf("%q: a tag %q after the last one", c.tag+c.last, name)
+		}
+	}
+}
+
 func TestScanReadsSingleQuotedAttributesOfSamples(t *testing.T) {
 	is := is.New(t)
 	doc, err := os.ReadFile("sample-vmap/testVast.xml")
@@ -1016,6 +1280,102 @@ func TestScanDecodeEveryField(t *testing.T) {
 			},
 		}},
 	})
+}
+
+// markupVast has elements that the decoder reads inside comments and CDATA
+// sections, where they are not elements.
+const markupVast = `<?xml version="1.0"?>
+<VAST version="4.0">
+  <Ad id="a">
+    <InLine>
+      <!--
+      <Impression>https://example.com/commented-out-1</Impression>
+      <Impression>https://example.com/commented-out-2</Impression>
+      -->
+      <Impression>https://example.com/impression</Impression>
+      <Creatives>
+        <Creative id="c">
+          <Linear>
+            <Duration>00:00:10</Duration>
+            <TrackingEvents>
+              <!--
+              <Tracking event="start">https://example.com/commented-out-1</Tracking>
+              <Tracking event="firstQuartile">https://example.com/commented-out-2</Tracking>
+              -->
+              <Tracking event="complete">https://example.com/complete</Tracking>
+            </TrackingEvents>
+          </Linear>
+          <CompanionAds>
+            <Companion>
+              <HTMLResource><![CDATA[<a href="https://example.com/"><Tracking event="start">in HTML</Tracking>
+                <MediaFile>in HTML</MediaFile></a></Creative><Creative id="in HTML">]]></HTMLResource>
+            </Companion>
+          </CompanionAds>
+        </Creative>
+      </Creatives>
+      <Extensions>
+        <Extension type="x"><Note><![CDATA[<b></Extension><Extension type="in CDATA">]]></Note></Extension>
+      </Extensions>
+    </InLine>
+  </Ad>
+</VAST>`
+
+// markupVmap is the same for VMAP.
+const markupVmap = `<vmap:VMAP xmlns:vmap="http://www.iab.net/vmap-1.0" version="1.0">
+  <!--
+  <vmap:AdBreak breakId="commented out 1" timeOffset="start"></vmap:AdBreak>
+  <vmap:AdBreak breakId="commented out 2" timeOffset="end"></vmap:AdBreak>
+  -->
+  <vmap:AdBreak breakId="b" breakType="linear" timeOffset="00:10:00">
+    <vmap:AdSource><vmap:VASTData><VAST version="4.0"><Ad id="a"><InLine>
+      <AdTitle><![CDATA[title]]></AdTitle>
+    </InLine></Ad></VAST></vmap:VASTData></vmap:AdSource>
+    <vmap:TrackingEvents>
+      <!--
+      <vmap:Tracking event="breakStart">https://example.com/commented-out-1</vmap:Tracking>
+      <vmap:Tracking event="error">https://example.com/commented-out-2</vmap:Tracking>
+      -->
+      <vmap:Tracking event="breakEnd">https://example.com/end</vmap:Tracking>
+    </vmap:TrackingEvents>
+    <vmap:Extensions>
+      <vmap:Extension type="x"><![CDATA[<b></vmap:AdBreak><vmap:AdBreak breakId="in CDATA">]]></vmap:Extension>
+    </vmap:Extensions>
+  </vmap:AdBreak>
+</vmap:VMAP>`
+
+func TestScanDecodeSkipsCommentsAndCDATA(t *testing.T) {
+	is := is.New(t)
+
+	vast, err := DecodeVastScan([]byte(markupVast))
+	is.NoErr(err)
+	is.Equal(len(vast.Ad), 1)
+	inline := vast.Ad[0].InLine
+	is.Equal(inline.Impression, []Impression{{Text: "https://example.com/impression"}})
+	is.Equal(len(inline.Creatives), 1)
+	linear := inline.Creatives[0].Linear
+	is.Equal(linear.TrackingEvents, []TrackingEvent{{Event: "complete", Text: "https://example.com/complete"}})
+	is.Equal(len(linear.MediaFiles), 0)
+	is.Equal(len(inline.Extensions), 1)
+	reference, err := DecodeVast([]byte(markupVast))
+	is.NoErr(err)
+	is.Equal(vast, reference) // the token decoder reads the same
+
+	vmap, err := DecodeVmapScan([]byte(markupVmap))
+	is.NoErr(err)
+	is.Equal(len(vmap.AdBreaks), 1)
+	is.Equal(vmap.AdBreaks[0].Id, "b")
+	is.Equal(vmap.AdBreaks[0].TrackingEvents, []TrackingEvent{{Event: "breakEnd", Text: "https://example.com/end"}})
+	is.Equal(vmap.AdBreaks[0].AdSource.VASTData.VAST.Ad[0].InLine.AdTitle, "title")
+	referenceVmap, err := DecodeVmap([]byte(markupVmap))
+	is.NoErr(err)
+	is.Equal(vmap, referenceVmap)
+
+	// A comment with a '>' in its text, and one that does not end.
+	vast, err = DecodeVastScan([]byte(`<VAST version="4.0"><Ad id="a"><InLine><!-- a > b ` +
+		`<Impression>commented out</Impression> --><Impression>u</Impression><!-- <AdTitle>t</AdTitle>` +
+		`</InLine></Ad></VAST>`))
+	is.NoErr(err)
+	is.Equal(vast, VAST{Version: "4.0", Ad: []Ad{{Id: "a", InLine: &InLine{Impression: []Impression{{Text: "u"}}}}}})
 }
 
 func TestScanDecodeIncompleteDocuments(t *testing.T) {
