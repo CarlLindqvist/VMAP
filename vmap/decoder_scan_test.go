@@ -50,69 +50,6 @@ func entityVmap(tb testing.TB, breaks int) []byte {
 	return doc.Bytes()
 }
 
-// referenceDecode is the entity decoding the scan decoder has to match: the
-// one the token decoder uses.
-func referenceDecode(text string) string {
-	return string(xmlStringToString([]byte(text)))
-}
-
-// scanDecode decodes one text with a scanner of its own.
-func scanDecode(text string) string {
-	s := scan{data: []byte(text)}
-	return s.decode(s.data)
-}
-
-var entityTexts = []string{
-	"", "plain", "&amp;", "&lt;&gt;&quot;&apos;", "a&amp;b&amp;c", "&amp;&amp;", "x&amp;", "&amp;x",
-	"https://example.com/t?a=1&amp;b=2&amp;c=%3B&amp;d=",
-	// Hexadecimal references of every length, in both cases.
-	"&#xA;", "&#xF6;", "&#xf6;", "&#x20AC;", "&#x1F600;", "&#x10FFFF;", "&#x110000;", "&#xFFFFFF;", "&#x0;",
-	"&#x00000041;", "&#x100000041;", "&#xD800;", "&#xDFFF;", "&#xFFFD;", "&#x7F;", "&#x80;", "&#x7FF;", "&#x800;",
-	// References that are read as hexadecimal although they are decimal.
-	"&#10;", "&#38;", "&#246;", "&#0;",
-	// '#' and 'x' are dropped wherever they are.
-	"&xamp;", "&#amp;", "&a#mp;", "&ampx;", "&x#lt;", "&#;", "&x;", "&#x;", "&##xx41;", "&#x4x1;", "&#X41;",
-	// Signs, overflow and other text between '&' and ';'.
-	"&+41;", "&-41;", "&-0;", "&-1;", "&7FFFFFFF;", "&80000000;", "&FFFFFFFF;", "&FFFFFFFFF;", "&100000000zz;",
-	"&12345678zz;", "&FFFFFFFFFFFFFFFFF;", "&4_1;", "&zz;", "&;", "& ;", "&unknown;", "&AMP;", "&amp",
-	// No ';' at all, or far away.
-	"&", "a&", "a&b", "a&b=2", "a=1&b=2;c=3", "&amp", "&#xF6", "&12345678", "&123456789;", "&1234567;x",
-	"&12345678;x", "&abcdefgh;", "&abcdefghi;", "a&bcdefghijklmnopqrstuvwxyz;d",
-	// Bytes that are not ASCII pass through.
-	"å&amp;ö", "\xff&amp;\xfe", "&\xff;", "\x00&#x0;\x00",
-}
-
-func TestScanDecodeMatchesReference(t *testing.T) {
-	is := is.New(t)
-	for _, text := range entityTexts {
-		is.Equal(scanDecode(text), referenceDecode(text)) // decoded text
-	}
-
-	// Random text over the bytes that matter to the decoder.
-	const alphabet = "&&&;;#xX+-_ 0123456789abcdefABCDEFamplgtquos=/?%\xc3\xb6"
-	rng := rand.New(rand.NewSource(1))
-	for range 20000 {
-		text := make([]byte, rng.Intn(40))
-		for i := range text {
-			text[i] = alphabet[rng.Intn(len(alphabet))]
-		}
-		if got, want := scanDecode(string(text)), referenceDecode(string(text)); got != want {
-			t.Fatalf("decode(%q) = %q, want %q", text, got, want)
-		}
-	}
-}
-
-func FuzzScanDecodeMatchesReference(f *testing.F) {
-	for _, text := range entityTexts {
-		f.Add(text)
-	}
-	f.Fuzz(func(t *testing.T, text string) {
-		if got, want := scanDecode(text), referenceDecode(text); got != want {
-			t.Fatalf("decode(%q) = %q, want %q", text, got, want)
-		}
-	})
-}
-
 // trackingVast returns a VAST document with one tracking event per text, and
 // the text as it stands in the document.
 func trackingVast(texts []string) []byte {
@@ -165,7 +102,7 @@ func TestScanDecodedTextsKeepTheirContent(t *testing.T) {
 	is.Equal(len(events), len(texts))
 	for i, event := range events {
 		is.Equal(event.Event, "e"+strconv.Itoa(i))
-		if event.Text != referenceDecode(texts[i]) {
+		if event.Text != slowDecode(texts[i]) {
 			t.Fatalf("text %d of %d bytes differs from the reference", i, len(texts[i]))
 		}
 	}

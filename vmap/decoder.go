@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"strconv"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/CarlLindqvist/xmltokenizer"
 )
@@ -69,10 +71,10 @@ func DecodeVmap(input []byte) (VMAP, error) {
 				attr := &token.Attrs[i]
 				switch string(attr.Name.Local) {
 				case "version":
-					vmap.Version = string(attr.Value)
+					vmap.Version = string(xmlStringToString(attr.Value))
 				case "vmap":
-					vmap.Vmap = string(attr.Value)
-					vmap.XMLName.Space = string(attr.Value)
+					vmap.Vmap = string(xmlStringToString(attr.Value))
+					vmap.XMLName.Space = vmap.Vmap
 				}
 				vmap.XMLName.Local = "VMAP"
 			}
@@ -105,11 +107,11 @@ func (adBreak *AdBreak) UnmarshalToken(tok *xmltokenizer.Tokenizer, se *xmltoken
 		attr := &se.Attrs[i]
 		switch string(attr.Name.Local) {
 		case "breakId":
-			adBreak.Id = string(attr.Value)
+			adBreak.Id = string(xmlStringToString(attr.Value))
 		case "breakType":
-			adBreak.BreakType = string(attr.Value)
+			adBreak.BreakType = string(xmlStringToString(attr.Value))
 		case "timeOffset":
-			err = adBreak.TimeOffset.UnmarshalText(attr.Value)
+			err = adBreak.TimeOffset.UnmarshalText(xmlStringToString(attr.Value))
 			if err != nil {
 				return err
 			}
@@ -151,7 +153,7 @@ func (adBreak *AdBreak) UnmarshalToken(tok *xmltokenizer.Tokenizer, se *xmltoken
 				attr := &token.Attrs[i]
 				switch string(attr.Name.Local) {
 				case "event":
-					t.Event = string(attr.Value)
+					t.Event = string(xmlStringToString(attr.Value))
 				}
 			}
 			if token.WasCDATA {
@@ -169,7 +171,7 @@ func (vast *VAST) UnmarshalToken(tok *xmltokenizer.Tokenizer, se *xmltokenizer.T
 		attr := &se.Attrs[i]
 		switch string(attr.Name.Local) {
 		case "version":
-			vast.Version = string(attr.Value)
+			vast.Version = string(xmlStringToString(attr.Value))
 		}
 	}
 
@@ -204,13 +206,13 @@ func (ad *Ad) UnmarshalToken(tok *xmltokenizer.Tokenizer, se *xmltokenizer.Token
 		attr := &se.Attrs[i]
 		switch string(attr.Name.Local) {
 		case "sequence":
-			seq, err := strconv.Atoi(string(attr.Value))
+			seq, err := strconv.Atoi(string(xmlStringToString(attr.Value)))
 			if err != nil {
 				return err
 			}
 			ad.Sequence = seq
 		case "id":
-			ad.Id = string(attr.Value)
+			ad.Id = string(xmlStringToString(attr.Value))
 		}
 	}
 	for {
@@ -267,7 +269,7 @@ func (inline *InLine) UnmarshalToken(tok *xmltokenizer.Tokenizer, se *xmltokeniz
 				attr := &token.Attrs[i]
 				switch string(attr.Name.Local) {
 				case "id":
-					imp.Id = string(attr.Value)
+					imp.Id = string(xmlStringToString(attr.Value))
 				}
 			}
 			if token.WasCDATA {
@@ -316,9 +318,9 @@ func (c *Creative) UnmarshalToken(tok *xmltokenizer.Tokenizer, se *xmltokenizer.
 		attr := &se.Attrs[i]
 		switch string(attr.Name.Local) {
 		case "id":
-			c.Id = string(attr.Value)
+			c.Id = string(xmlStringToString(attr.Value))
 		case "adId":
-			c.AdId = string(attr.Value)
+			c.AdId = string(xmlStringToString(attr.Value))
 		case "sequence":
 			//TODO
 		}
@@ -343,7 +345,7 @@ func (c *Creative) UnmarshalToken(tok *xmltokenizer.Tokenizer, se *xmltokenizer.
 				attr := &token.Attrs[i]
 				switch string(attr.Name.Local) {
 				case "idRegistry":
-					uaid.IdRegistry = string(attr.Value)
+					uaid.IdRegistry = string(xmlStringToString(attr.Value))
 				}
 			}
 			if token.WasCDATA {
@@ -361,7 +363,7 @@ func (c *Creative) UnmarshalToken(tok *xmltokenizer.Tokenizer, se *xmltokenizer.
 				attr := &token.Attrs[i]
 				switch string(attr.Name.Local) {
 				case "event":
-					t.Event = string(attr.Value)
+					t.Event = string(xmlStringToString(attr.Value))
 				}
 			}
 			if token.WasCDATA {
@@ -376,7 +378,7 @@ func (c *Creative) UnmarshalToken(tok *xmltokenizer.Tokenizer, se *xmltokenizer.
 				attr := &token.Attrs[i]
 				switch string(attr.Name.Local) {
 				case "id":
-					c.Linear.ClickThrough.Id = string(attr.Value)
+					c.Linear.ClickThrough.Id = string(xmlStringToString(attr.Value))
 				}
 			}
 			if token.WasCDATA {
@@ -393,7 +395,7 @@ func (c *Creative) UnmarshalToken(tok *xmltokenizer.Tokenizer, se *xmltokenizer.
 				attr := &token.Attrs[i]
 				switch string(attr.Name.Local) {
 				case "id":
-					ct.Id = string(attr.Value)
+					ct.Id = string(xmlStringToString(attr.Value))
 				}
 			}
 			if token.WasCDATA {
@@ -424,26 +426,26 @@ func (c *Creative) UnmarshalToken(tok *xmltokenizer.Tokenizer, se *xmltokenizer.
 				attr := &token.Attrs[i]
 				switch string(attr.Name.Local) {
 				case "bitrate":
-					m.Bitrate, err = strconv.Atoi(string(attr.Value))
+					m.Bitrate, err = strconv.Atoi(string(xmlStringToString(attr.Value)))
 					if err != nil {
 						return err
 					}
 				case "height":
-					m.Height, err = strconv.Atoi(string(attr.Value))
+					m.Height, err = strconv.Atoi(string(xmlStringToString(attr.Value)))
 					if err != nil {
 						return err
 					}
 				case "width":
-					m.Width, err = strconv.Atoi(string(attr.Value))
+					m.Width, err = strconv.Atoi(string(xmlStringToString(attr.Value)))
 					if err != nil {
 						return err
 					}
 				case "delivery":
-					m.Delivery = string(attr.Value)
+					m.Delivery = string(xmlStringToString(attr.Value))
 				case "type":
-					m.MediaType = string(attr.Value)
+					m.MediaType = string(xmlStringToString(attr.Value))
 				case "codec":
-					m.Codec = string(attr.Value)
+					m.Codec = string(xmlStringToString(attr.Value))
 				}
 			}
 			if token.WasCDATA {
@@ -461,7 +463,7 @@ func (ext *Extension) UnmarshalToken(tok *xmltokenizer.Tokenizer, se *xmltokeniz
 		attr := &se.Attrs[i]
 		switch string(attr.Name.Local) {
 		case "type":
-			ext.ExtensionType = string(attr.Value)
+			ext.ExtensionType = string(xmlStringToString(attr.Value))
 		}
 	}
 	for {
@@ -483,11 +485,11 @@ func (ext *Extension) UnmarshalToken(tok *xmltokenizer.Tokenizer, se *xmltokeniz
 				attr := &token.Attrs[i]
 				switch string(attr.Name.Local) {
 				case "creativeId":
-					par.CreativeId = string(attr.Value)
+					par.CreativeId = string(xmlStringToString(attr.Value))
 				case "name":
-					par.Name = string(attr.Value)
+					par.Name = string(xmlStringToString(attr.Value))
 				case "type":
-					par.CreativeParameterType = string(attr.Value)
+					par.CreativeParameterType = string(xmlStringToString(attr.Value))
 				}
 			}
 			if token.WasCDATA {
@@ -500,59 +502,115 @@ func (ext *Extension) UnmarshalToken(tok *xmltokenizer.Tokenizer, se *xmltokeniz
 	}
 }
 
+// xmlStringToString decodes the references in input and returns the decoded
+// text. It writes the text over input: decoded text is never longer than its
+// source. See appendDecoded for the rules.
 func xmlStringToString(input []byte) []byte {
-	o := 0
-	for i := 0; i < len(input); i++ {
-		b := input[i]
-
-		switch b {
-		//If we see a '&' we have a special character that needs decoding
-		case '&':
-			cb := make([]byte, 0, 4)
-		specialCharLoop:
-			for {
-				i++
-				if i >= len(input) {
-					break
-				}
-
-				c := input[i]
-				switch c {
-				case '#', 'x':
-				case ';':
-					break specialCharLoop
-				default:
-					cb = append(cb, c)
-				}
-			}
-			ch := decodeSpecialCharacterFromHexCode(cb)
-			for _, l := range []byte(string(ch)) {
-				input[o] = l
-				o++
-			}
-		//This is just a normal byte, just output it
-		default:
-			input[o] = b
-			o++
-		}
+	amp := bytes.IndexByte(input, '&')
+	if amp < 0 {
+		return input
 	}
-	return input[0:o]
+	return appendDecoded(input[:amp], input[amp:])
 }
 
-func decodeSpecialCharacterFromHexCode(input []byte) rune {
-	// Handle &amp; &lt; &gt; &apos; &quot;
-	switch string(input) {
-	case "amp":
-		return '&'
-	case "lt":
-		return '<'
-	case "gt":
-		return '>'
-	case "apos":
-		return '\''
-	case "quot":
-		return '"'
+// appendDecoded appends text to dst, with each reference in it replaced by
+// the character it stands for:
+//
+//   - &amp; &lt; &gt; &apos; and &quot; give & < > ' and "
+//   - &#38; and &#x26; give the character with that number, which is decimal
+//     or, after an 'x', hexadecimal
+//
+// Everything else is kept as written: a name that is not one of those five,
+// a '&' on its own, a reference without its ';', and a number that is not a
+// character XML allows, such as &#0;.
+//
+// That is what encoding/xml gives for text it accepts when it is not strict.
+// It gives U+FFFD for the number of a surrogate, such as &#xD800;, and so
+// does this.
+//
+// dst can be the start of the array that holds text: what is written never
+// gets ahead of what is read, as no reference is shorter than its character.
+func appendDecoded(dst, text []byte) []byte {
+	for {
+		amp := bytes.IndexByte(text, '&')
+		if amp < 0 {
+			return append(dst, text...)
+		}
+		dst = append(dst, text[:amp]...)
+		text = text[amp:]
+
+		// "&amp;" is by far the most common reference in URLs, so it is read
+		// here, without a call.
+		if len(text) >= 5 && text[1] == 'a' && text[2] == 'm' && text[3] == 'p' && text[4] == ';' {
+			dst = append(dst, '&')
+			text = text[5:]
+			continue
+		}
+		r, n := reference(text)
+		dst = utf8.AppendRune(dst, r)
+		text = text[n:]
 	}
-	codePoint, _ := strconv.ParseInt(string(input), 16, 32)
-	return rune(codePoint)
+}
+
+// reference reads the reference that b starts with, for every reference but
+// "&amp;", which appendDecoded reads itself. b[0] is '&'. It returns the
+// character and the length of the reference, or '&' and 1 if b does not
+// start with a reference: the '&' is then text.
+func reference(b []byte) (r rune, n int) {
+	if len(b) < 4 {
+		return '&', 1 // "&lt;" and "&#9;" are the shortest
+	}
+	if b[1] == '#' {
+		return charReference(b)
+	}
+	switch {
+	case string(b[1:4]) == "lt;":
+		return '<', 4
+	case string(b[1:4]) == "gt;":
+		return '>', 4
+	case len(b) >= 6 && string(b[1:6]) == "apos;":
+		return '\'', 6
+	case len(b) >= 6 && string(b[1:6]) == "quot;":
+		return '"', 6
+	}
+	return '&', 1
+}
+
+// charReference is reference for b that starts with "&#" and has at least
+// four bytes.
+func charReference(b []byte) (r rune, n int) {
+	i, base := 2, rune(10)
+	if b[2] == 'x' {
+		i, base = 3, 16
+	}
+	for ; i < len(b); i++ {
+		var digit rune
+		switch c := b[i]; {
+		case '0' <= c && c <= '9':
+			digit = rune(c - '0')
+		case base == 16 && 'a' <= c && c <= 'f':
+			digit = rune(c-'a') + 10
+		case base == 16 && 'A' <= c && c <= 'F':
+			digit = rune(c-'A') + 10
+		case c == ';' && refersToChar(r):
+			// Without a digit r is 0, which is not a character.
+			return r, i + 1
+		default:
+			return '&', 1
+		}
+		// Stopping here keeps the number from overflowing, whatever the
+		// number of digits.
+		if r = r*base + digit; r > unicode.MaxRune {
+			break
+		}
+	}
+	return '&', 1
+}
+
+// refersToChar reports whether a character reference can have the number r,
+// which is at most unicode.MaxRune. That is the characters of XML and the
+// surrogates. For a surrogate the character is U+FFFD, which is what writing
+// one as UTF-8 gives.
+func refersToChar(r rune) bool {
+	return r >= 0x20 && r != 0xFFFE && r != 0xFFFF || r == '\t' || r == '\n' || r == '\r'
 }
