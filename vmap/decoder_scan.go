@@ -373,7 +373,7 @@ func DecodeVmapScan(input []byte) (VMAP, error) {
 	found := false
 
 	for {
-		name, isEnd, _ := s.next()
+		name, isEnd, selfClose := s.next()
 		if name == nil {
 			break
 		}
@@ -394,7 +394,7 @@ func DecodeVmapScan(input []byte) (VMAP, error) {
 			vmap.XMLName.Local = "VMAP"
 			s.endAttrs()
 		case "AdBreak":
-			vmap.AdBreaks = append(vmap.AdBreaks, scanAdBreak(&s))
+			vmap.AdBreaks = append(vmap.AdBreaks, scanAdBreak(&s, selfClose))
 		}
 	}
 
@@ -421,11 +421,12 @@ func DecodeVastScan(input []byte) (VAST, error) {
 			continue
 		}
 		if string(name) == "VAST" {
-			found = true
-			if selfClose {
+			// A self-closing root does not replace one that is decoded.
+			if selfClose && found {
 				break
 			}
-			vast = scanVast(&s)
+			found = true
+			vast = scanVast(&s, selfClose)
 		}
 	}
 
@@ -436,8 +437,11 @@ func DecodeVastScan(input []byte) (VAST, error) {
 }
 
 // --- Per-element scanners ---
+//
+// Each one is called for a start tag. empty is set for a self-closing tag,
+// which has attributes but no content: the elements after it are not its own.
 
-func scanAdBreak(s *scan) AdBreak {
+func scanAdBreak(s *scan, empty bool) AdBreak {
 	var ab AdBreak
 	ab.AdSource = &AdSource{VASTData: &VASTData{}}
 
@@ -451,6 +455,9 @@ func scanAdBreak(s *scan) AdBreak {
 		_ = ab.TimeOffset.UnmarshalText(v)
 	}
 	s.endAttrs()
+	if empty {
+		return ab
+	}
 
 	for {
 		name, isEnd, selfClose := s.next()
@@ -465,11 +472,7 @@ func scanAdBreak(s *scan) AdBreak {
 		}
 		switch string(name) {
 		case "VAST":
-			if selfClose {
-				ab.AdSource.VASTData.VAST = &VAST{}
-				continue
-			}
-			vast := scanVast(s)
+			vast := scanVast(s, selfClose)
 			ab.AdSource.VASTData.VAST = &vast
 		case "Tracking":
 			if ab.TrackingEvents == nil {
@@ -487,15 +490,18 @@ func scanAdBreak(s *scan) AdBreak {
 	return ab
 }
 
-func scanVast(s *scan) VAST {
+func scanVast(s *scan, empty bool) VAST {
 	var vast VAST
 	if v := s.attr("version"); v != nil {
 		vast.Version = byteStr(v)
 	}
 	s.endAttrs()
+	if empty {
+		return vast
+	}
 
 	for {
-		name, isEnd, _ := s.next()
+		name, isEnd, selfClose := s.next()
 		if name == nil {
 			break
 		}
@@ -506,13 +512,13 @@ func scanVast(s *scan) VAST {
 			continue
 		}
 		if string(name) == "Ad" {
-			vast.Ad = append(vast.Ad, scanAd(s))
+			vast.Ad = append(vast.Ad, scanAd(s, selfClose))
 		}
 	}
 	return vast
 }
 
-func scanAd(s *scan) Ad {
+func scanAd(s *scan, empty bool) Ad {
 	var ad Ad
 	if v := s.attr("id"); v != nil {
 		ad.Id = byteStr(v)
@@ -521,9 +527,12 @@ func scanAd(s *scan) Ad {
 		ad.Sequence, _ = strconv.Atoi(byteStr(v))
 	}
 	s.endAttrs()
+	if empty {
+		return ad
+	}
 
 	for {
-		name, isEnd, _ := s.next()
+		name, isEnd, selfClose := s.next()
 		if name == nil {
 			break
 		}
@@ -534,19 +543,22 @@ func scanAd(s *scan) Ad {
 			continue
 		}
 		if string(name) == "InLine" {
-			inline := scanInLine(s)
+			inline := scanInLine(s, selfClose)
 			ad.InLine = &inline
 		}
 	}
 	return ad
 }
 
-func scanInLine(s *scan) InLine {
+func scanInLine(s *scan, empty bool) InLine {
 	var inline InLine
 	s.endAttrs()
+	if empty {
+		return inline
+	}
 
 	for {
-		name, isEnd, _ := s.next()
+		name, isEnd, selfClose := s.next()
 		if name == nil {
 			break
 		}
@@ -558,7 +570,7 @@ func scanInLine(s *scan) InLine {
 		}
 		switch string(name) {
 		case "Creative":
-			inline.Creatives = append(inline.Creatives, scanCreative(s))
+			inline.Creatives = append(inline.Creatives, scanCreative(s, selfClose))
 		case "Impression":
 			var imp Impression
 			if v := s.attr("id"); v != nil {
@@ -574,7 +586,7 @@ func scanInLine(s *scan) InLine {
 			s.endAttrs()
 			inline.AdTitle = s.textStr()
 		case "Extension":
-			inline.Extensions = append(inline.Extensions, scanExtension(s))
+			inline.Extensions = append(inline.Extensions, scanExtension(s, selfClose))
 		case "Error":
 			s.endAttrs()
 			inline.Error = &Error{Value: s.textStr()}
@@ -583,7 +595,7 @@ func scanInLine(s *scan) InLine {
 	return inline
 }
 
-func scanCreative(s *scan) Creative {
+func scanCreative(s *scan, empty bool) Creative {
 	var c Creative
 	if v := s.attr("id"); v != nil {
 		c.Id = byteStr(v)
@@ -592,6 +604,9 @@ func scanCreative(s *scan) Creative {
 		c.AdId = byteStr(v)
 	}
 	s.endAttrs()
+	if empty {
+		return c
+	}
 
 	for {
 		name, isEnd, _ := s.next()
@@ -691,12 +706,15 @@ func scanCreative(s *scan) Creative {
 	return c
 }
 
-func scanExtension(s *scan) Extension {
+func scanExtension(s *scan, empty bool) Extension {
 	var ext Extension
 	if v := s.attr("type"); v != nil {
 		ext.ExtensionType = byteStr(v)
 	}
 	s.endAttrs()
+	if empty {
+		return ext
+	}
 
 	for {
 		name, isEnd, _ := s.next()

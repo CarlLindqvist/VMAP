@@ -555,7 +555,16 @@ func TestScanDecodeRoots(t *testing.T) {
 
 	vast, err := DecodeVastScan([]byte(`<VAST version="3.0"/>`))
 	is.NoErr(err)
-	is.Equal(vast, VAST{}) // a self-closing VAST is empty
+	is.Equal(vast, VAST{Version: "3.0"}) // a self-closing VAST has no ads
+
+	// A self-closing root after a decoded one does not replace it, and
+	// neither does one after that.
+	const decoded = `<VAST version="3.0"><Ad id="2"></Ad></VAST>`
+	for _, after := range []string{`<VAST/>`, `<VAST version="4.1"/>`, `<VAST/><VAST version="4.1"></VAST>`} {
+		vast, err = DecodeVastScan([]byte(decoded + after))
+		is.NoErr(err)
+		is.Equal(vast, VAST{Version: "3.0", Ad: []Ad{{Id: "2"}}})
+	}
 
 	_, err = DecodeVastScan([]byte(`<Ad id="1"></Ad>`))
 	is.True(err != nil) // no VAST element
@@ -572,7 +581,7 @@ func TestScanDecodeRoots(t *testing.T) {
 	is.Equal(vmap.AdBreaks[0].Id, "b")
 	is.Equal(vmap.AdBreaks[0].BreakType, "linear")
 	is.Equal(vmap.AdBreaks[0].TimeOffset.Position, OffsetStart)
-	is.Equal(*vmap.AdBreaks[0].AdSource.VASTData.VAST, VAST{}) // a self-closing VAST in a break is empty
+	is.Equal(*vmap.AdBreaks[0].AdSource.VASTData.VAST, VAST{Version: "3.0"}) // and none in a break either
 
 	_, err = DecodeVmapScan([]byte(`<VAST version="3.0"/>`))
 	is.True(err != nil) // no VMAP element
