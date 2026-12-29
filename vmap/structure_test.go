@@ -347,7 +347,7 @@ func TestDecodeVmapScan(t *testing.T) {
 		is.Equal(a.TimeOffset, b.TimeOffset)
 		is.Equal(len(a.TrackingEvents), len(b.TrackingEvents))
 		for j := range a.TrackingEvents {
-			is.Equal(strings.TrimSpace(a.TrackingEvents[j].Text), strings.TrimSpace(b.TrackingEvents[j].Text))
+			is.Equal(a.TrackingEvents[j].Text, b.TrackingEvents[j].Text)
 			is.Equal(a.TrackingEvents[j].Event, b.TrackingEvents[j].Event)
 		}
 
@@ -362,8 +362,8 @@ func TestDecodeVmapScan(t *testing.T) {
 			is.Equal(v1.Ad[j].Sequence, v2.Ad[j].Sequence)
 			if v1.Ad[j].InLine != nil {
 				is.True(v2.Ad[j].InLine != nil)
-				is.Equal(strings.TrimSpace(v1.Ad[j].InLine.AdSystem), strings.TrimSpace(v2.Ad[j].InLine.AdSystem))
-				is.Equal(strings.TrimSpace(v1.Ad[j].InLine.AdTitle), strings.TrimSpace(v2.Ad[j].InLine.AdTitle))
+				is.Equal(v1.Ad[j].InLine.AdSystem, v2.Ad[j].InLine.AdSystem)
+				is.Equal(v1.Ad[j].InLine.AdTitle, v2.Ad[j].InLine.AdTitle)
 				is.Equal(v1.Ad[j].InLine.Error, v2.Ad[j].InLine.Error)
 				is.Equal(len(v1.Ad[j].InLine.Creatives), len(v2.Ad[j].InLine.Creatives))
 			}
@@ -390,8 +390,8 @@ func TestDecodeVastScan(t *testing.T) {
 		is.Equal(a.Sequence, b.Sequence)
 		if a.InLine != nil {
 			is.True(b.InLine != nil)
-			is.Equal(strings.TrimSpace(a.InLine.AdSystem), strings.TrimSpace(b.InLine.AdSystem))
-			is.Equal(strings.TrimSpace(a.InLine.AdTitle), strings.TrimSpace(b.InLine.AdTitle))
+			is.Equal(a.InLine.AdSystem, b.InLine.AdSystem)
+			is.Equal(a.InLine.AdTitle, b.InLine.AdTitle)
 			is.Equal(a.InLine.Error, b.InLine.Error)
 			is.Equal(len(a.InLine.Impression), len(b.InLine.Impression))
 			is.Equal(len(a.InLine.Creatives), len(b.InLine.Creatives))

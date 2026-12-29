@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"strconv"
-	"unicode/utf8"
 	"unsafe"
 )
 
@@ -373,8 +372,10 @@ func (s *scan) endAttrs() {
 	}
 }
 
-// text extracts text or CDATA content from the current position until the
-// next '<'. Returns the raw bytes and whether it was CDATA.
+// text extracts the text at the current position: the content of a CDATA
+// section, or else what stands before the next '<'. Returns the raw bytes,
+// without the white space around them, and whether it was CDATA: nothing in
+// a CDATA section is decoded. White space alone gives nil.
 func (s *scan) text() (content []byte, wasCDATA bool) {
 	if s.pos >= len(s.data) {
 		return nil, false
@@ -393,7 +394,7 @@ func (s *scan) text() (content []byte, wasCDATA bool) {
 			return nil, false
 		}
 		s.pos = start + end + len(cdataClose)
-		return s.data[start : start+end], true
+		return bytes.TrimSpace(s.data[start : start+end]), true
 	}
 
 	i := bytes.IndexByte(s.data[s.pos:], '<')
@@ -420,8 +421,8 @@ func (s *scan) textStr() string {
 	return s.decode(content)
 }
 
-// decode converts XML text bytes to a Go string, decoding entities the way
-// xmlStringToString does. Zero-copy when no entities are present.
+// decode converts XML text bytes to a Go string, decoding references the way
+// appendDecoded does. Zero-copy when there is no '&'.
 func (s *scan) decode(b []byte) string {
 	amp := bytes.IndexByte(b, '&')
 	if amp < 0 {
@@ -434,28 +435,7 @@ func (s *scan) decode(b []byte) string {
 	}
 	used := len(s.decoded)
 	free := cap(s.decoded) - used
-	dst := s.decoded[used:used]
-	for amp >= 0 {
-		dst = append(dst, b[:amp]...)
-		b = b[amp+1:]
-
-		// "&amp;" is by far the most common reference in URLs.
-		if len(b) >= 4 && b[0] == 'a' && b[1] == 'm' && b[2] == 'p' && b[3] == ';' {
-			dst = append(dst, '&')
-			b = b[4:]
-		} else {
-			// The reference runs to the next ';', or to the end without one.
-			ref := b
-			if semi := indexSemicolon(b); semi >= 0 {
-				ref, b = b[:semi], b[semi+1:]
-			} else {
-				b = nil
-			}
-			dst = utf8.AppendRune(dst, entity(ref))
-		}
-		amp = bytes.IndexByte(b, '&')
-	}
-	dst = append(dst, b...)
+	dst := appendDecoded(append(s.decoded[used:used], b[:amp]...), b[amp:])
 
 	// Reserve the bytes that were written, so that the next text goes after
 	// them. Decoded text is never longer than its source, so it always fits
@@ -468,22 +448,14 @@ func (s *scan) decode(b []byte) string {
 	return byteStr(dst)
 }
 
-// indexSemicolon is bytes.IndexByte(b, ';') with a shortcut for the usual
-// case of a short reference.
-func indexSemicolon(b []byte) int {
-	const short = 8
-	for i := 0; i < len(b) && i < short; i++ {
-		if b[i] == ';' {
-			return i
-		}
+// decodeInto is decode for a value that is parsed and not kept: the result
+// is b itself, or the decoded text appended to buf. b is not written to.
+func decodeInto(buf, b []byte) []byte {
+	amp := bytes.IndexByte(b, '&')
+	if amp < 0 {
+		return b
 	}
-	if len(b) <= short {
-		return -1
-	}
-	if i := bytes.IndexByte(b[short:], ';'); i >= 0 {
-		return short + i
-	}
-	return -1
+	return appendDecoded(append(buf, b[:amp]...), b[amp:])
 }
 
 // newChunk starts a text chunk with room for at least need bytes.
@@ -494,52 +466,6 @@ func (s *scan) newChunk(need int) {
 	// All text still to come is no longer than need plus the rest of the input.
 	size = min(size, need+len(s.data)-s.pos)
 	s.decoded = make([]byte, 0, max(size, need))
-}
-
-// entity returns the character for the reference between '&' and ';'.
-func entity(ref []byte) rune {
-	switch string(ref) {
-	case "amp":
-		return '&'
-	case "lt":
-		return '<'
-	case "gt":
-		return '>'
-	case "apos":
-		return '\''
-	case "quot":
-		return '"'
-	}
-	if n := len(ref); n > 2 && n <= 8 && ref[0] == '#' && ref[1] == 'x' {
-		// "#x" and up to six hexadecimal digits, which cannot overflow.
-		var r rune
-		for _, c := range ref[2:] {
-			switch {
-			case '0' <= c && c <= '9':
-				r = r<<4 | rune(c-'0')
-			case 'a' <= c && c <= 'f':
-				r = r<<4 | rune(c-'a'+10)
-			case 'A' <= c && c <= 'F':
-				r = r<<4 | rune(c-'A'+10)
-			default:
-				return entitySlow(ref)
-			}
-		}
-		return r
-	}
-	return entitySlow(ref)
-}
-
-// entitySlow handles every reference that entity has no shortcut for, with
-// the rules of xmlStringToString: '#' and 'x' are dropped wherever they are.
-func entitySlow(ref []byte) rune {
-	code := make([]byte, 0, 16)
-	for _, c := range ref {
-		if c != '#' && c != 'x' {
-			code = append(code, c)
-		}
-	}
-	return decodeSpecialCharacterFromHexCode(code)
 }
 
 // --- Top-level decoders ---
@@ -560,7 +486,7 @@ func DecodeVmapScan(input []byte) (VMAP, error) {
 	found := false
 
 	for {
-		name, isEnd, _ := s.next()
+		name, isEnd, selfClose := s.next()
 		if name == nil {
 			break
 		}
@@ -572,16 +498,16 @@ func DecodeVmapScan(input []byte) (VMAP, error) {
 		case "VMAP":
 			found = true
 			if v := s.attr("version"); v != nil {
-				vmap.Version = byteStr(v)
+				vmap.Version = s.decode(v)
 			}
 			if v := s.attr("vmap"); v != nil {
-				vmap.Vmap = byteStr(v)
-				vmap.XMLName.Space = byteStr(v)
+				vmap.Vmap = s.decode(v)
+				vmap.XMLName.Space = vmap.Vmap
 			}
 			vmap.XMLName.Local = "VMAP"
 			s.endAttrs()
 		case "AdBreak":
-			vmap.AdBreaks = append(vmap.AdBreaks, scanAdBreak(&s))
+			vmap.AdBreaks = append(vmap.AdBreaks, scanAdBreak(&s, selfClose))
 		}
 	}
 
@@ -608,11 +534,12 @@ func DecodeVastScan(input []byte) (VAST, error) {
 			continue
 		}
 		if string(name) == "VAST" {
-			found = true
-			if selfClose {
+			// A self-closing root does not replace one that is decoded.
+			if selfClose && found {
 				break
 			}
-			vast = scanVast(&s)
+			found = true
+			vast = scanVast(&s, selfClose)
 		}
 	}
 
@@ -623,21 +550,28 @@ func DecodeVastScan(input []byte) (VAST, error) {
 }
 
 // --- Per-element scanners ---
+//
+// Each one is called for a start tag. empty is set for a self-closing tag,
+// which has attributes but no content: the elements after it are not its own.
 
-func scanAdBreak(s *scan) AdBreak {
+func scanAdBreak(s *scan, empty bool) AdBreak {
 	var ab AdBreak
 	ab.AdSource = &AdSource{VASTData: &VASTData{}}
 
 	if v := s.attr("breakId"); v != nil {
-		ab.Id = byteStr(v)
+		ab.Id = s.decode(v)
 	}
 	if v := s.attr("breakType"); v != nil {
-		ab.BreakType = byteStr(v)
+		ab.BreakType = s.decode(v)
 	}
 	if v := s.attr("timeOffset"); v != nil {
-		_ = ab.TimeOffset.UnmarshalText(v)
+		var buf [64]byte
+		_ = ab.TimeOffset.UnmarshalText(decodeInto(buf[:0], v))
 	}
 	s.endAttrs()
+	if empty {
+		return ab
+	}
 
 	for {
 		name, isEnd, selfClose := s.next()
@@ -652,11 +586,7 @@ func scanAdBreak(s *scan) AdBreak {
 		}
 		switch string(name) {
 		case "VAST":
-			if selfClose {
-				ab.AdSource.VASTData.VAST = &VAST{}
-				continue
-			}
-			vast := scanVast(s)
+			vast := scanVast(s, selfClose)
 			ab.AdSource.VASTData.VAST = &vast
 		case "Tracking":
 			if ab.TrackingEvents == nil {
@@ -664,7 +594,7 @@ func scanAdBreak(s *scan) AdBreak {
 			}
 			var t TrackingEvent
 			if v := s.attr("event"); v != nil {
-				t.Event = byteStr(v)
+				t.Event = s.decode(v)
 			}
 			s.endAttrs()
 			t.Text = s.textStr()
@@ -674,15 +604,18 @@ func scanAdBreak(s *scan) AdBreak {
 	return ab
 }
 
-func scanVast(s *scan) VAST {
+func scanVast(s *scan, empty bool) VAST {
 	var vast VAST
 	if v := s.attr("version"); v != nil {
-		vast.Version = byteStr(v)
+		vast.Version = s.decode(v)
 	}
 	s.endAttrs()
+	if empty {
+		return vast
+	}
 
 	for {
-		name, isEnd, _ := s.next()
+		name, isEnd, selfClose := s.next()
 		if name == nil {
 			break
 		}
@@ -693,24 +626,27 @@ func scanVast(s *scan) VAST {
 			continue
 		}
 		if string(name) == "Ad" {
-			vast.Ad = append(vast.Ad, scanAd(s))
+			vast.Ad = append(vast.Ad, scanAd(s, selfClose))
 		}
 	}
 	return vast
 }
 
-func scanAd(s *scan) Ad {
+func scanAd(s *scan, empty bool) Ad {
 	var ad Ad
 	if v := s.attr("id"); v != nil {
-		ad.Id = byteStr(v)
+		ad.Id = s.decode(v)
 	}
 	if v := s.attr("sequence"); v != nil {
-		ad.Sequence, _ = strconv.Atoi(byteStr(v))
+		ad.Sequence, _ = strconv.Atoi(s.decode(v))
 	}
 	s.endAttrs()
+	if empty {
+		return ad
+	}
 
 	for {
-		name, isEnd, _ := s.next()
+		name, isEnd, selfClose := s.next()
 		if name == nil {
 			break
 		}
@@ -721,19 +657,22 @@ func scanAd(s *scan) Ad {
 			continue
 		}
 		if string(name) == "InLine" {
-			inline := scanInLine(s)
+			inline := scanInLine(s, selfClose)
 			ad.InLine = &inline
 		}
 	}
 	return ad
 }
 
-func scanInLine(s *scan) InLine {
+func scanInLine(s *scan, empty bool) InLine {
 	var inline InLine
 	s.endAttrs()
+	if empty {
+		return inline
+	}
 
 	for {
-		name, isEnd, _ := s.next()
+		name, isEnd, selfClose := s.next()
 		if name == nil {
 			break
 		}
@@ -745,11 +684,11 @@ func scanInLine(s *scan) InLine {
 		}
 		switch string(name) {
 		case "Creative":
-			inline.Creatives = append(inline.Creatives, scanCreative(s))
+			inline.Creatives = append(inline.Creatives, scanCreative(s, selfClose))
 		case "Impression":
 			var imp Impression
 			if v := s.attr("id"); v != nil {
-				imp.Id = byteStr(v)
+				imp.Id = s.decode(v)
 			}
 			s.endAttrs()
 			imp.Text = s.textStr()
@@ -761,7 +700,7 @@ func scanInLine(s *scan) InLine {
 			s.endAttrs()
 			inline.AdTitle = s.textStr()
 		case "Extension":
-			inline.Extensions = append(inline.Extensions, scanExtension(s))
+			inline.Extensions = append(inline.Extensions, scanExtension(s, selfClose))
 		case "Error":
 			s.endAttrs()
 			inline.Error = &Error{Value: s.textStr()}
@@ -770,15 +709,18 @@ func scanInLine(s *scan) InLine {
 	return inline
 }
 
-func scanCreative(s *scan) Creative {
+func scanCreative(s *scan, empty bool) Creative {
 	var c Creative
 	if v := s.attr("id"); v != nil {
-		c.Id = byteStr(v)
+		c.Id = s.decode(v)
 	}
 	if v := s.attr("adId"); v != nil {
-		c.AdId = byteStr(v)
+		c.AdId = s.decode(v)
 	}
 	s.endAttrs()
+	if empty {
+		return c
+	}
 
 	for {
 		name, isEnd, _ := s.next()
@@ -795,7 +737,7 @@ func scanCreative(s *scan) Creative {
 		case "UniversalAdId":
 			var uaid UniversalAdId
 			if v := s.attr("idRegistry"); v != nil {
-				uaid.IdRegistry = byteStr(v)
+				uaid.IdRegistry = s.decode(v)
 			}
 			s.endAttrs()
 			uaid.Id = s.textStr()
@@ -806,7 +748,7 @@ func scanCreative(s *scan) Creative {
 			}
 			var t TrackingEvent
 			if v := s.attr("event"); v != nil {
-				t.Event = byteStr(v)
+				t.Event = s.decode(v)
 			}
 			s.endAttrs()
 			t.Text = s.textStr()
@@ -817,7 +759,7 @@ func scanCreative(s *scan) Creative {
 			}
 			c.Linear.ClickThrough = &ClickThrough{}
 			if v := s.attr("id"); v != nil {
-				c.Linear.ClickThrough.Id = byteStr(v)
+				c.Linear.ClickThrough.Id = s.decode(v)
 			}
 			s.endAttrs()
 			c.Linear.ClickThrough.Text = s.textStr()
@@ -827,7 +769,7 @@ func scanCreative(s *scan) Creative {
 			}
 			var ct ClickTracking
 			if v := s.attr("id"); v != nil {
-				ct.Id = byteStr(v)
+				ct.Id = s.decode(v)
 			}
 			s.endAttrs()
 			ct.Text = s.textStr()
@@ -839,13 +781,11 @@ func scanCreative(s *scan) Creative {
 			s.endAttrs()
 			content, wasCDATA := s.text()
 			if content != nil {
-				if wasCDATA || bytes.IndexByte(content, '&') < 0 {
-					_ = c.Linear.Duration.UnmarshalText(content)
-				} else {
-					var buf [64]byte
-					cp := append(buf[:0], content...)
-					_ = c.Linear.Duration.UnmarshalText(xmlStringToString(cp))
+				var buf [64]byte
+				if !wasCDATA {
+					content = decodeInto(buf[:0], content)
 				}
+				_ = c.Linear.Duration.UnmarshalText(content)
 			}
 		case "MediaFile":
 			if c.Linear == nil {
@@ -853,22 +793,22 @@ func scanCreative(s *scan) Creative {
 			}
 			var m MediaFile
 			if v := s.attr("bitrate"); v != nil {
-				m.Bitrate, _ = strconv.Atoi(byteStr(v))
+				m.Bitrate, _ = strconv.Atoi(s.decode(v))
 			}
 			if v := s.attr("height"); v != nil {
-				m.Height, _ = strconv.Atoi(byteStr(v))
+				m.Height, _ = strconv.Atoi(s.decode(v))
 			}
 			if v := s.attr("width"); v != nil {
-				m.Width, _ = strconv.Atoi(byteStr(v))
+				m.Width, _ = strconv.Atoi(s.decode(v))
 			}
 			if v := s.attr("delivery"); v != nil {
-				m.Delivery = byteStr(v)
+				m.Delivery = s.decode(v)
 			}
 			if v := s.attr("type"); v != nil {
-				m.MediaType = byteStr(v)
+				m.MediaType = s.decode(v)
 			}
 			if v := s.attr("codec"); v != nil {
-				m.Codec = byteStr(v)
+				m.Codec = s.decode(v)
 			}
 			s.endAttrs()
 			m.Text = s.textStr()
@@ -878,12 +818,15 @@ func scanCreative(s *scan) Creative {
 	return c
 }
 
-func scanExtension(s *scan) Extension {
+func scanExtension(s *scan, empty bool) Extension {
 	var ext Extension
 	if v := s.attr("type"); v != nil {
-		ext.ExtensionType = byteStr(v)
+		ext.ExtensionType = s.decode(v)
 	}
 	s.endAttrs()
+	if empty {
+		return ext
+	}
 
 	for {
 		name, isEnd, _ := s.next()
@@ -899,13 +842,13 @@ func scanExtension(s *scan) Extension {
 		if string(name) == "CreativeParameter" {
 			var par CreativeParameter
 			if v := s.attr("creativeId"); v != nil {
-				par.CreativeId = byteStr(v)
+				par.CreativeId = s.decode(v)
 			}
 			if v := s.attr("name"); v != nil {
-				par.Name = byteStr(v)
+				par.Name = s.decode(v)
 			}
 			if v := s.attr("type"); v != nil {
-				par.CreativeParameterType = byteStr(v)
+				par.CreativeParameterType = s.decode(v)
 			}
 			s.endAttrs()
 			par.Value = s.textStr()
