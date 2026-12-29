@@ -1,6 +1,9 @@
 package vmap
 
 import (
+	"encoding/binary"
+	"math/bits"
+	"slices"
 	"strconv"
 )
 
@@ -34,62 +37,92 @@ func MarshalVastAppend(buf []byte, v *VAST) ([]byte, error) {
 
 // escText escapes text content, matching encoding/xml.EscapeText.
 func escText(buf []byte, s string) []byte {
-	last := 0
-	for i := 0; i < len(s); i++ {
-		var esc string
-		switch s[i] {
-		case '&':
-			esc = "&amp;"
-		case '<':
-			esc = "&lt;"
-		case '>':
-			esc = "&gt;"
-		case '"':
-			esc = "&#34;"
-		case '\t':
-			esc = "&#x9;"
-		case '\n':
-			esc = "&#xA;"
-		case '\r':
-			esc = "&#xD;"
-		default:
-			continue
-		}
-		buf = append(buf, s[last:i]...)
-		buf = append(buf, esc...)
-		last = i + 1
-	}
-	return append(buf, s[last:]...)
+	return appendEscaped(buf, s)
 }
 
 // escAttr escapes attribute values, matching encoding/xml attribute escaping.
 func escAttr(buf []byte, s string) []byte {
-	last := 0
-	for i := 0; i < len(s); i++ {
-		var esc string
-		switch s[i] {
-		case '&':
-			esc = "&amp;"
-		case '<':
-			esc = "&lt;"
-		case '>':
-			esc = "&gt;"
-		case '"':
-			esc = "&#34;"
-		case '\t':
-			esc = "&#x9;"
-		case '\n':
-			esc = "&#xA;"
-		case '\r':
-			esc = "&#xD;"
-		default:
+	return appendEscaped(buf, s)
+}
+
+// appendEscaped appends s to buf, with each character that needs it replaced
+// by a reference.
+//
+// The characters to replace in a URL are close together, so finding and
+// copying what is between them eight bytes at a time beats looking at each
+// byte and a call for each copy.
+func appendEscaped(buf []byte, s string) []byte {
+	text := []byte(s) // not a copy, as text is only read
+	for len(text) >= 8 {
+		if cap(buf)-len(buf) < 8 {
+			buf = slices.Grow(buf, len(text))
+		}
+
+		// The whole word is written, and then what is after the first
+		// character to replace is written over. That is never less than what
+		// is left of the word, as no replacement is shorter than its
+		// character, so nothing is written past the end of the result.
+		word := binary.LittleEndian.Uint64(text)
+		end := len(buf)
+		binary.LittleEndian.PutUint64(buf[end:end+8], word)
+		found := findEscapable(word)
+		if found == 0 {
+			buf, text = buf[:end+8], text[8:]
 			continue
 		}
-		buf = append(buf, s[last:i]...)
-		buf = append(buf, esc...)
-		last = i + 1
+		n := bits.TrailingZeros64(found) / 8
+		buf = appendEscapedByte(buf[:end+n], text[n])
+		text = text[n+1:]
 	}
-	return append(buf, s[last:]...)
+	for _, c := range text {
+		if c > '>' || escapable>>c&1 == 0 {
+			buf = append(buf, c)
+			continue
+		}
+		buf = appendEscapedByte(buf, c)
+	}
+	return buf
+}
+
+// escapable has the bit set for each character that appendEscapedByte
+// replaces.
+const escapable = uint64(1<<'"' | 1<<'&' | 1<<'<' | 1<<'>' | 1<<'\t' | 1<<'\n' | 1<<'\r')
+
+// findEscapable returns a word whose lowest set bit is the highest bit of the
+// first byte of word that appendEscapedByte may replace, or 0 if there is
+// none. Those are '"', '&', '<', '>' and everything below a space. Bits above
+// that one can be set for other bytes.
+func findEscapable(word uint64) uint64 {
+	const ones, highBits = 0x0101010101010101, 0x8080808080808080
+
+	// '"' and '&' differ in one bit, and so do '<' and '>'. With that bit set
+	// in every byte, one comparison finds both.
+	quoteOrAmp := (word | ones*('"'^'&')) ^ ones*('"'|'&')
+	lessOrGreater := (word | ones*('<'^'>')) ^ ones*('<'|'>')
+	return ((quoteOrAmp-ones)&^quoteOrAmp |
+		(lessOrGreater-ones)&^lessOrGreater |
+		(word-ones*' ')&^word) & highBits
+}
+
+// appendEscapedByte appends c, or the reference that replaces it, to buf.
+func appendEscapedByte(buf []byte, c byte) []byte {
+	switch c {
+	case '&':
+		return append(buf, "&amp;"...)
+	case '<':
+		return append(buf, "&lt;"...)
+	case '>':
+		return append(buf, "&gt;"...)
+	case '"':
+		return append(buf, "&#34;"...)
+	case '\t':
+		return append(buf, "&#x9;"...)
+	case '\n':
+		return append(buf, "&#xA;"...)
+	case '\r':
+		return append(buf, "&#xD;"...)
+	}
+	return append(buf, c)
 }
 
 // --- duration / time offset helpers (allocation-free) ---
