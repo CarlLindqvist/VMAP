@@ -2,6 +2,7 @@ package vmap
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"strconv"
 	"unicode/utf8"
@@ -31,10 +32,34 @@ var (
 	prefixEnd = [256]bool{' ': true, '>': true, '/': true, '\t': true, '\n': true, '\r': true, ':': true}
 )
 
+// attrSpace marks the white space between the attributes of a tag, and
+// attrNameEnd the bytes that end an attribute name.
+var (
+	attrSpace   = [256]bool{' ': true, '\t': true, '\n': true, '\r': true}
+	attrNameEnd = [256]bool{
+		' ': true, '\t': true, '\n': true, '\r': true, '=': true, '>': true, '<': true, '/': true, '"': true,
+		'\'': true,
+	}
+)
+
+// eightSpaces is what eight bytes of indentation read as.
+const eightSpaces = 0x2020202020202020
+
 // The delimiters of a CDATA section.
 const cdataOpen = "<![CDATA["
 
 var cdataClose = []byte("]]>")
+
+// attrSpan locates one attribute of a start tag in the input.
+type attrSpan struct {
+	name, nameEnd int // the local name, without a namespace prefix
+	val, valEnd   int // the value, without its quotes
+	prefixed      bool
+}
+
+// maxAttrs is how many attributes of one start tag are kept. A tag with more
+// is read to its end, and the attributes after these are not found.
+const maxAttrs = 256
 
 // scan is a minimal byte scanner for VMAP/VAST XML.
 type scan struct {
@@ -47,6 +72,18 @@ type scan struct {
 	// endAttrs has moved past the attributes.
 	afterTag int
 
+	// readTo is how far the attributes of that start tag were read. next
+	// goes on from there: a '<' in the value of an attribute does not start
+	// a tag, and no attribute is read a second time.
+	readTo int
+
+	// The attributes of that start tag: the first ones are in attrBuf, which
+	// holds the 14 that VAST 4 defines for a MediaFile, and any further ones
+	// in attrMore, up to maxAttrs in all.
+	attrBuf  [16]attrSpan
+	nAttrs   int
+	attrMore []attrSpan
+
 	// decoded is the current chunk of decoded text. Returned strings point
 	// into it, so it is only appended to within its capacity, and a full
 	// chunk is replaced by a new one.
@@ -58,9 +95,16 @@ type scan struct {
 // input, whether it is an end tag, and whether it is self-closing.
 // After return, pos is right after the tag name (before attrs and '>').
 // For end tags, pos is advanced past '>'.
+//
+// A start tag ends at the first '>' that is not inside an attribute value.
 func (s *scan) next() (name []byte, isEnd, selfClose bool) {
 	data := s.data
-	s.afterTag = 0
+	if s.readTo > s.pos {
+		s.pos = s.readTo
+	}
+	s.afterTag, s.readTo = 0, 0
+	s.nAttrs = 0
+	s.attrMore = s.attrMore[:0]
 	for {
 		i := bytes.IndexByte(data[s.pos:], '<')
 		if i < 0 {
@@ -121,9 +165,120 @@ func (s *scan) next() (name []byte, isEnd, selfClose bool) {
 			return name, true, false
 		}
 		s.pos = p
+		if gt > p {
+			gt, selfClose = s.scanAttrs(p, gt)
+		}
 		s.afterTag = gt + 1
-		return name, false, gt > p && data[gt-1] == '/'
+		return name, false, selfClose
 	}
+}
+
+// scanAttrs reads the attributes of a start tag. i is the index right after
+// the tag name and gt the index of the first '>' after it. It returns the
+// index of the '>' that ends the tag and whether the tag is self-closing.
+//
+// An attribute is name="value" or name='value', with optional white space
+// around '='. Anything else between the attributes is skipped.
+//
+// A value can contain '>', in which case the tag ends at a later '>' than
+// gt. That takes a value that is closed and has no '<' in it, as in
+// well-formed XML. A quote that is never closed would otherwise take the tags
+// that follow for its value: the tag then ends at the '>' found so far, with
+// the attributes before that quote.
+//
+// Reading also stops at a '<' between the attributes, where the next tag
+// starts. Without that, the attributes of a document of start tags that are
+// not closed would be read once for each of them.
+//
+// readTo is set to where reading stopped.
+func (s *scan) scanAttrs(i, gt int) (end int, selfClose bool) {
+	data := s.data
+	// data[gt] is '>', which is neither white space nor part of a name, so
+	// the loops below stop there at the latest.
+	for {
+		// An attribute on a line of its own comes after indentation, which is
+		// skipped eight spaces at a time.
+		for attrSpace[data[i]] {
+			i++
+			for len(data)-i >= 8 && binary.LittleEndian.Uint64(data[i:]) == eightSpaces {
+				i += 8
+			}
+		}
+		switch data[i] {
+		case '>':
+			s.readTo = i + 1
+			return i, false
+		case '<':
+			return s.cutShort(i, gt)
+		case '/':
+			if data[i+1] == '>' {
+				s.readTo = i + 2
+				return i + 1, true
+			}
+			i++
+			continue
+		}
+
+		start, local := i, i
+		for !attrNameEnd[data[i]] {
+			if data[i] == ':' {
+				local = i + 1
+			}
+			i++
+		}
+		nameEnd := i
+		if nameEnd == start {
+			i++ // a quote or '=' without a name
+			continue
+		}
+		for attrSpace[data[i]] {
+			i++
+		}
+		if data[i] != '=' {
+			continue // a name without a value
+		}
+		i++
+		for attrSpace[data[i]] {
+			i++
+		}
+		quote := data[i]
+		if quote != '"' && quote != '\'' {
+			continue // a value without quotes is not read
+		}
+
+		val := i + 1
+		closing := bytes.IndexByte(data[val:], quote)
+		if closing < 0 {
+			return s.cutShort(start, gt)
+		}
+		valEnd := val + closing
+		if valEnd > gt {
+			if bytes.IndexByte(data[val:valEnd], '<') >= 0 {
+				return s.cutShort(start, gt)
+			}
+			next := bytes.IndexByte(data[valEnd:], '>')
+			if next < 0 {
+				return s.cutShort(start, gt)
+			}
+			gt = valEnd + next
+		}
+
+		a := attrSpan{name: local, nameEnd: nameEnd, val: val, valEnd: valEnd, prefixed: local != start}
+		if s.nAttrs < len(s.attrBuf) {
+			s.attrBuf[s.nAttrs] = a
+			s.nAttrs++
+		} else if len(s.attrMore) < maxAttrs-len(s.attrBuf) {
+			s.attrMore = append(s.attrMore, a)
+		}
+		i = valEnd + 1
+	}
+}
+
+// cutShort ends the reading of attributes at i, where something that is not
+// an attribute of the tag starts. The tag ends at gt, the '>' found so far.
+func (s *scan) cutShort(i, gt int) (end int, selfClose bool) {
+	s.readTo = i
+	return gt, s.data[gt-1] == '/'
 }
 
 // attr finds the value of the named attribute in the current tag,
@@ -131,48 +286,30 @@ func (s *scan) next() (name []byte, isEnd, selfClose bool) {
 // Must be called after next() and before endAttrs(). There is no value
 // after an end tag or after endAttrs.
 //
-// A match is name="value" right after a space or, for a prefixed attribute
-// such as xmlns:vmap, right after ':'. The first match after a space wins
-// over any match after ':'.
+// An attribute without a prefix wins over one with a prefix, such as
+// xmlns:vmap. Otherwise the first one in the tag wins.
 func (s *scan) attr(name string) []byte {
 	if s.afterTag == 0 {
 		return nil
 	}
-	region := s.data[s.pos : s.afterTag-1]
-
 	var prefixed []byte
-	hasPrefixed := false
-	// A match needs one byte before it, so the search starts at 1. Searching
-	// for the first byte of the name skips indentation quickly.
-	for from := 1; from < len(region); {
-		i := bytes.IndexByte(region[from:], name[0])
-		if i < 0 {
-			break
+	for i := 0; i < s.nAttrs+len(s.attrMore); i++ {
+		var a *attrSpan
+		if i < s.nAttrs {
+			a = &s.attrBuf[i]
+		} else {
+			a = &s.attrMore[i-s.nAttrs]
 		}
-		at := from + i
-		from = at + 1
-		end := at + len(name)
-		if end+2 > len(region) {
-			break
-		}
-		if region[end] != '=' || region[end+1] != '"' || string(region[at:end]) != name {
+		if a.nameEnd-a.name != len(name) || string(s.data[a.name:a.nameEnd]) != name {
 			continue
 		}
-		before := region[at-1]
-		if before != ' ' && (before != ':' || hasPrefixed) {
-			continue
-		}
-		// Without a closing quote there is no value, and no later match
-		// either, since a match contains a quote.
-		closing := bytes.IndexByte(region[end+2:], '"')
-		if closing < 0 {
-			break
-		}
-		value := region[end+2 : end+2+closing]
-		if before == ' ' {
+		value := s.data[a.val:a.valEnd]
+		if !a.prefixed {
 			return value
 		}
-		prefixed, hasPrefixed = value, true
+		if prefixed == nil {
+			prefixed = value
+		}
 	}
 	return prefixed
 }

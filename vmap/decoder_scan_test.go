@@ -2,6 +2,7 @@ package vmap
 
 import (
 	"bytes"
+	"encoding/xml"
 	"fmt"
 	"math/rand"
 	"os"
@@ -256,6 +257,27 @@ func TestScanNext(t *testing.T) {
 		{`<a />`, "a:empty@2"},
 		{`<a b="1"/>`, "a:empty@2"},
 		{`<a b="/">`, "a:start@2"},
+		{`<a b="x/>">`, "a:start@2"},
+		{`<a b=">"/>`, "a:empty@2"},
+		{`<a b='/>'/>`, "a:empty@2"},
+		{`<a b="1" />`, "a:empty@2"},
+		{`<a b="1"/ >`, "a:start@2"},
+		{`<a b/>`, "a:empty@2"},
+		{`<a b="c>d"/>`, "a:empty@2"},
+
+		// A tag that is not closed before the next one starts.
+		{`<a <b>`, "a:start@2 b:start@5"},
+		{`<a <b/>`, "a:empty@2 b:empty@5"},
+		{`<a b="1" <c d="2"/>`, "a:empty@2 c:empty@11"},
+		{`<a <b <c>`, "a:start@2 b:start@5 c:start@8"},
+
+		// A quote that is not closed leaves the end of the tag at the first '>'.
+		{`<a b="/>`, "a:empty@2"},
+		{`<a b="c>`, "a:start@2"},
+		{`<a b="/><c d="1">`, "a:empty@2 c:start@10"},
+		{`<a b="c><d e="1">`, "a:start@2 d:start@10"},
+		{`<a b="/>" c="`, "a:empty@2"},
+		{`<a b="c>" d="`, "a:start@2"},
 		{`<a/b>`, "a:start@2"},
 		{`<a>text</a><b/>`, "a:start@2 a:end@11 b:empty@13"},
 		{`<a><b></b></a>`, "a:start@2 b:start@5 b:end@10 a:end@14"},
@@ -282,6 +304,18 @@ func TestScanNext(t *testing.T) {
 		{`<a:b:c>`, "b:c:start@6"},
 		{`<:a>`, "a:start@3"},
 		{`<ns:>`, ":start@4"},
+
+		// A '<' in the value of an attribute starts no tag.
+		{`<a b="<c">`, "a:start@2"},
+		{`<a b="<c" d='<e'><f>`, "a:start@2 f:start@19"},
+		{`<a b="<c"/><f>`, "a:empty@2 f:start@13"},
+		{`<a b = "<c" ><f>`, "a:start@2 f:start@15"},
+		{`<a b="</c>">`, "a:start@2 c:end@10"}, // not with a '>' in the value as well
+		// The next tag starts at a '<' between the attributes, or after an
+		// attribute whose quote is never closed.
+		{`<a b="<c" <d e="<f">`, "a:start@2 d:start@12"},
+		{`<a b="<c" d="x><e>`, "a:start@2 e:start@17"},
+		{`<a b="<c" d="x><e f="<g">`, "a:start@2 e:start@17"},
 
 		// Declarations, comments and processing instructions end at the first '>'.
 		{`<?xml version="1.0"?><a>`, "a:start@23"},
@@ -355,7 +389,7 @@ func TestScanAttr(t *testing.T) {
 		{`<a idx="1" id="2">`, "id", "2", true, 18},
 		{`<a width="1" id="2">`, "id", "2", true, 20},
 
-		// A prefixed name matches, but a name after a space comes first.
+		// A prefixed name matches, but a name without a prefix comes first.
 		{root, "vmap", "http://www.iab.net/vmap-1.0", true, 66},
 		{root, "version", "1.0", true, 66},
 		{`<a ns:id="1">`, "id", "1", true, 13},
@@ -364,31 +398,83 @@ func TestScanAttr(t *testing.T) {
 		{`<a id="2" ns:id="1">`, "id", "2", true, 20},
 		{`<M xsi:type="a" type="b">`, "type", "b", true, 25},
 		{`<a ns:id="1" other:id="3">`, "id", "1", true, 26},
+		{`<a a:b:id="1">`, "id", "1", true, 14},
 		{`<a id="1" id="2">`, "id", "1", true, 17},
 
-		// Only name="value" right after a space or ':' is a match.
-		{"<a\tid=\"1\">", "id", "", false, 10},
-		{"<a\nid=\"1\">", "id", "", false, 10},
-		{`<a id='1'>`, "id", "", false, 10},
-		{`<a id = "1">`, "id", "", false, 12},
+		// White space of any kind separates attributes and can surround '='.
+		{"<a\tid=\"1\">", "id", "1", true, 10},
+		{"<a\nid=\"1\">", "id", "1", true, 10},
+		{"<a\r\n  id=\"1\"\r\n>", "id", "1", true, 15},
+		{`<a id = "1">`, "id", "1", true, 12},
+		{"<a id\t=\n\"1\">", "id", "1", true, 12},
+		{"<a id\n=\t\"1\">", "id", "1", true, 12},
+		{"<a id\r\n=\r\n\"1\">", "id", "1", true, 14},
+		{`<a id="1"b="2">`, "b", "2", true, 15},
+
+		// A value is in double or single quotes and can hold the other kind.
+		{`<a id='1'>`, "id", "1", true, 10},
+		{`<a id=''>`, "id", "", true, 9},
+		{`<a id='1' b="2">`, "id", "1", true, 16},
+		{`<a id='1' b="2">`, "b", "2", true, 16},
+		{`<a id='say "hi"'>`, "id", `say "hi"`, true, 17},
+		{`<a id="it's">`, "id", "it's", true, 13},
+		{`<a x=' id="5"' id="6">`, "id", "6", true, 22},
+		{`<a x=" id='5'" id='6'>`, "id", "6", true, 22},
+
+		// What is not name="value" is skipped. There is no value without quotes.
 		{`<a id=1>`, "id", "", false, 8},
 		{`<a id=1 b="2">`, "id", "", false, 14},
-		{`<a id='1' b="2">`, "id", "", false, 16},
+		{`<a id=1 b="2">`, "b", "2", true, 14},
 		{`<a id:"1">`, "id", "", false, 10},
 		{`<a id>`, "id", "", false, 6},
+		{`<a id b="2">`, "b", "2", true, 12},
+		{`<a = "1" b="2">`, "b", "2", true, 15},
+		{`<a "1" b="2">`, "b", "2", true, 13},
+		{`<a / b="2">`, "b", "2", true, 11},
+		{`<a "b="2">`, "b", "2", true, 10},
+		{`<a 'b="2">`, "b", "2", true, 10},
+		{`<a =>`, "id", "", false, 5},
+		{`<a '>`, "id", "", false, 5},
+		{`<a x=" id="5">`, "id", "", false, 14},
 
-		// Values are not decoded, and the match may be inside another value.
+		// Values are not decoded.
 		{`<a id="a&amp;b">`, "id", "a&amp;b", true, 16},
-		{`<a x=" id="5">`, "id", "5", true, 14},
-		{`<a x=' id="5"' id="6">`, "id", "5", true, 22},
 
-		// The tag ends at the first '>', also inside a value.
-		{`<a id="x>y">`, "id", "", false, 9},
+		// A value can hold '>', which does not end the tag.
+		{`<a id="x>y">`, "id", "x>y", true, 12},
+		{`<a id='>'>`, "id", ">", true, 10},
+		{`<a id="x>y" b="2">`, "b", "2", true, 18},
+		{`<a id="x>y>z" b=">>">`, "b", ">>", true, 21},
+		{`<a id="x>y"/>`, "id", "x>y", true, 13},
+
+		// A value before the first '>' can hold '<'.
+		{`<a id="x<y">`, "id", "x<y", true, 12},
+
+		// Reading stops at a '<' between the attributes. The tag still ends at
+		// the first '>'.
+		{`<a id="1" <b x="2">`, "id", "1", true, 19},
+		{`<a id="1" <b x="2">`, "x", "", false, 19},
+		{`<a id="1"<b c="2">`, "id", "1", true, 18},
+		{`<a id="1"<b c="2">`, "c", "", false, 18},
+		{`<a <b id="1">`, "id", "", false, 13},
+		{`<a id<b="1">`, "b", "", false, 12},
+		{`<a id<b c="1">`, "c", "", false, 14},
+		{`<a id=<b c="1">`, "c", "", false, 15},
+		{`<a x="<" id="1">`, "id", "1", true, 16},
+
+		// The tag does not go past a '>' for a quote that is never closed, or
+		// that has a '<' before it is closed.
+		{`<a id="x<y>z" b="2">`, "b", "", false, 11},
 		{`<a id=">`, "id", "", false, 8},
 		{`<a id="1>`, "id", "", false, 9},
 		{`<a b:id="x>`, "id", "", false, 11},
 		{`<a b:id="x" id="1>`, "id", "x", true, 18},
 		{`<a ns:id="" id="2>`, "id", "", true, 18},
+		{`<a id="1><b id="2">`, "id", "", false, 9},
+		{`<a b="0" id="1><c d="2">`, "b", "0", true, 15},
+		{`<a b="0" id="1><c d="2">`, "id", "", false, 15},
+		{`<a id="x>y`, "id", "", false, 9},
+		{`<a id="x>y" b="1`, "id", "", false, 9},
 
 		// Without a '>' there are no attributes and the position stays.
 		{`<a`, "id", "", false, 2},
@@ -465,6 +551,409 @@ func TestScanAttrAfterEndAttrs(t *testing.T) {
 	name, _, _ := s.next()
 	is.Equal(string(name), "b")
 	is.Equal(string(s.attr("id")), "2")
+}
+
+func TestScanNextAfterEndAttrs(t *testing.T) {
+	// Past the attributes, the next tag is the one after the '>', also when
+	// reading the attributes stopped before it.
+	for _, c := range []struct{ doc, want string }{
+		{`<a b="1"><c>`, "c"},
+		{`<a b="1"/><c>`, "c"},
+		{`<a b="1" <c d="2"><e>`, "e"},
+		{`<a b="1" <c d="2"/><e>`, "e"},
+		{`<a b="1" c="2><d e="3"><f>`, "d"},
+	} {
+		s := scan{data: []byte(c.doc)}
+		s.next()
+		if b := s.attr("b"); string(b) != "1" {
+			t.Errorf("b of %q = %q", c.doc, b)
+		}
+		s.endAttrs()
+		if name, _, _ := s.next(); string(name) != c.want {
+			t.Errorf("the tag after the attributes of %q is %q, want %q", c.doc, name, c.want)
+		}
+	}
+}
+
+func TestScanAttrOfMediaFile(t *testing.T) {
+	// VAST 4 defines 14 attributes for a MediaFile, more than for any other
+	// element. They are kept without an allocation.
+	is := is.New(t)
+	s := scan{data: []byte(`<MediaFile id="1" delivery="progressive" type="video/mp4" bitrate="5000" ` +
+		`minBitrate="4000" maxBitrate="6000" width="1920" height="1080" scalable="true" ` +
+		`maintainAspectRatio="true" codec="h264" apiFramework="VPAID" fileSize="1000" mediaType="2D"/>`)}
+	s.next()
+	is.Equal(s.nAttrs, 14)
+	is.Equal(cap(s.attrMore), 0)
+	is.Equal(string(s.attr("id")), "1")
+	is.Equal(string(s.attr("mediaType")), "2D")
+}
+
+func TestScanAttrManyAttributes(t *testing.T) {
+	is := is.New(t)
+	var tag strings.Builder
+	tag.WriteString("<a")
+	const count = 3 * len(scan{}.attrBuf)
+	for i := range count {
+		fmt.Fprintf(&tag, " n%d='v%d'", i, i)
+	}
+	tag.WriteString("/>")
+
+	s := scan{data: []byte(tag.String())}
+	_, _, selfClose := s.next()
+	is.True(selfClose)
+	for i := range count {
+		is.Equal(string(s.attr("n"+strconv.Itoa(i))), "v"+strconv.Itoa(i))
+	}
+	is.True(s.attr("n"+strconv.Itoa(count)) == nil)
+	s.endAttrs()
+	is.Equal(s.pos, tag.Len())
+
+	// The next tag starts without the attributes of this one.
+	s = scan{data: []byte(tag.String() + `<b n1="other">`)}
+	s.next()
+	s.next()
+	is.Equal(string(s.attr("n1")), "other")
+	is.True(s.attr("n0") == nil)
+	is.True(s.attr("n"+strconv.Itoa(count-1)) == nil)
+}
+
+func TestScanAttrOfTagsThatAreNotClosed(t *testing.T) {
+	// Every one of these start tags has its '>' at the end of the document.
+	// Reading the attributes of a tag stops where the next tag starts.
+	// Reading on to the '>' would take seconds for a large document.
+	const tags = 300
+	for _, c := range []struct {
+		tag   string
+		attrs int
+		b     string
+	}{
+		{`<a b="c" `, 1, "c"},
+		{`<a b`, 0, ""}, // the next tag starts right after a name
+	} {
+		s := scan{data: append(bytes.Repeat([]byte(c.tag), tags), '>')}
+		for i := range tags {
+			name, isEnd, selfClose := s.next()
+			b := s.attr("b")
+			if string(name) != "a" || isEnd || selfClose || string(b) != c.b {
+				t.Fatalf("tag %q at %d: end tag %v, self-closing %v, b = %q", name, s.pos, isEnd, selfClose, b)
+			}
+			if got := s.nAttrs + len(s.attrMore); got != c.attrs {
+				t.Fatalf("tag %d of %q has %d attributes, want %d", i, c.tag, got, c.attrs)
+			}
+			// The last tag is read to the '>'.
+			readTo := (i + 1) * len(c.tag)
+			if i == tags-1 {
+				readTo = len(s.data)
+			}
+			if s.readTo != readTo {
+				t.Fatalf("tag %d of %q was read to %d, want %d", i, c.tag, s.readTo, readTo)
+			}
+		}
+		if name, _, _ := s.next(); name != nil {
+			t.Fatalf("a tag %q after the last one", name)
+		}
+	}
+}
+
+func TestScanAttrValuesThatHoldTags(t *testing.T) {
+	// Each value holds what looks like a start tag. Taking it for one would
+	// read the rest of the outer tag again for each value.
+	const values = 100
+	doc := "<a " + strings.Repeat(`x="<a " `, values) + "><b>"
+	for _, readAttrs := range []bool{false, true} {
+		s := scan{data: []byte(doc)}
+		name, _, _ := s.next()
+		if got := s.nAttrs + len(s.attrMore); string(name) != "a" || got != values {
+			t.Fatalf("tag %q has %d attributes, want a with %d", name, got, values)
+		}
+		if readAttrs {
+			if x := s.attr("x"); string(x) != "<a " {
+				t.Fatalf("x = %q", x)
+			}
+			s.endAttrs()
+		}
+		// The next tag is the one after the '>', whether the caller went
+		// past the attributes or not.
+		if name, _, _ = s.next(); string(name) != "b" || s.pos != len(doc)-1 {
+			t.Fatalf("the next tag is %q at %d, want b at %d", name, s.pos, len(doc)-1)
+		}
+		if got := s.nAttrs + len(s.attrMore); got != 0 {
+			t.Fatalf("b has %d attributes", got)
+		}
+	}
+}
+
+func TestScanAttrKeepsTheFirstAttributes(t *testing.T) {
+	is := is.New(t)
+	var tag strings.Builder
+	tag.WriteString("<a")
+	const count = maxAttrs + 50
+	for i := range count {
+		fmt.Fprintf(&tag, ` n%d="v%d"`, i, i)
+	}
+	tag.WriteString(` last=">"/>`)
+
+	s := scan{data: []byte(tag.String() + "<b>")}
+	_, _, selfClose := s.next()
+	is.True(selfClose) // the tag is read to its end
+	is.Equal(s.nAttrs+len(s.attrMore), maxAttrs)
+	is.Equal(cap(s.attrMore) < 2*maxAttrs, true)
+	for i := range maxAttrs {
+		is.Equal(string(s.attr("n"+strconv.Itoa(i))), "v"+strconv.Itoa(i))
+	}
+	is.True(s.attr("n"+strconv.Itoa(maxAttrs)) == nil)
+	is.True(s.attr("last") == nil)
+	name, _, _ := s.next()
+	is.Equal(string(name), "b")
+}
+
+func TestScanAttrIndentation(t *testing.T) {
+	// The runs of spaces are longer and shorter than the eight that are
+	// skipped at a time, and the last tag ends the input, so that there are
+	// fewer than eight bytes left to look at.
+	for before := range 41 {
+		for after := range 20 {
+			tag := "<a\n" + strings.Repeat(" ", before) + `id="1"` + strings.Repeat(" ", after)
+			for _, end := range []string{">", "/>", "b='2'>", "\t>"} {
+				doc := tag + end
+				s := scan{data: []byte(doc)}
+				_, _, selfClose := s.next()
+				id := s.attr("id")
+				s.endAttrs()
+				if string(id) != "1" || selfClose != (end == "/>") || s.pos != len(doc) {
+					t.Fatalf("%q: id %q, self-closing %v, position %d of %d", doc, id, selfClose, s.pos, len(doc))
+				}
+			}
+
+			// Without a '>' there is no tag to read attributes from.
+			s := scan{data: []byte(tag)}
+			s.next()
+			if id := s.attr("id"); id != nil || s.pos != 2 {
+				t.Fatalf("%q: id %q, position %d", tag, id, s.pos)
+			}
+		}
+	}
+}
+
+// xmlStartTag reads the start tag that doc begins with the way encoding/xml
+// does. It returns the name of the tag, its attributes in order, its length
+// and whether it is self-closing. Names are as written, with any prefix. ok
+// is false when encoding/xml does not accept the tag.
+func xmlStartTag(doc string) (name string, attrs [][2]string, length int, selfClosing, ok bool) {
+	written := func(name xml.Name) string {
+		if name.Space != "" {
+			return name.Space + ":" + name.Local
+		}
+		return name.Local
+	}
+	d := xml.NewDecoder(strings.NewReader(doc))
+	tok, err := d.RawToken()
+	if err != nil {
+		return "", nil, 0, false, false
+	}
+	start, isStart := tok.(xml.StartElement)
+	if !isStart {
+		return "", nil, 0, false, false
+	}
+	length = int(d.InputOffset())
+	for _, a := range start.Attr {
+		attrs = append(attrs, [2]string{written(a.Name), a.Value})
+	}
+	// For a self-closing tag the end comes next without reading any further.
+	if tok, err = d.RawToken(); err == nil {
+		_, isEnd := tok.(xml.EndElement)
+		selfClosing = isEnd && int(d.InputOffset()) == length
+	}
+	return written(start.Name), attrs, length, selfClosing, true
+}
+
+// checkStartTag reads the start tag that doc begins with and compares the
+// result with encoding/xml where that accepts the tag. It reports whether it
+// did.
+func checkStartTag(t *testing.T, doc string) bool {
+	t.Helper()
+	s := scan{data: []byte(doc)}
+	name, isEnd, selfClose := s.next()
+
+	// Whatever the input is, the attributes lie in order inside the tag.
+	at := s.pos
+	for i := 0; i < s.nAttrs+len(s.attrMore); i++ {
+		var a attrSpan
+		if i < s.nAttrs {
+			a = s.attrBuf[i]
+		} else {
+			a = s.attrMore[i-s.nAttrs]
+		}
+		if a.name < at || a.nameEnd < a.name || a.val <= a.nameEnd || a.valEnd < a.val || a.valEnd >= s.afterTag-1 {
+			t.Fatalf("attribute %d of %q is at %+v, outside %d to %d", i, doc, a, at, s.afterTag-1)
+		}
+		at = a.valEnd + 1
+	}
+	if s.afterTag > 0 && doc[s.afterTag-1] != '>' {
+		t.Fatalf("the tag of %q ends at %d, which is not a '>'", doc, s.afterTag-1)
+	}
+	// Reading stops inside the tag, and next goes on from there or from the
+	// end of the name.
+	if s.readTo > s.afterTag || (s.readTo != 0 && s.readTo < s.pos) || (s.afterTag == 0 && s.readTo != 0) {
+		t.Fatalf("the tag of %q was read to %d, outside %d to %d", doc, s.readTo, s.pos, s.afterTag)
+	}
+
+	wantName, attrs, length, wantSelfClose, ok := xmlStartTag(doc)
+	if !ok {
+		return false
+	}
+	wantName = wantName[strings.IndexByte(wantName, ':')+1:] // the scanner leaves out a prefix
+	if string(name) != wantName || isEnd || selfClose != wantSelfClose || s.afterTag != length {
+		t.Fatalf("tag of %q: name %q, end tag %v, self-closing %v, length %d; want %q, false, %v, %d",
+			doc, name, isEnd, selfClose, s.afterTag, wantName, wantSelfClose, length)
+	}
+	// Where encoding/xml accepts the tag, all of it was read, so that next
+	// goes on after it. A tag that ends right after its name is not read.
+	if s.readTo != length && (s.readTo != 0 || length != s.pos+1) {
+		t.Fatalf("the tag of %q was read to %d, want %d", doc, s.readTo, length)
+	}
+	attrs = attrs[:min(len(attrs), maxAttrs)]
+	if got := s.nAttrs + len(s.attrMore); got != len(attrs) {
+		t.Fatalf("%q has %d attributes, want %d: %q", doc, got, len(attrs), attrs)
+	}
+
+	// For each local name, the first attribute without a prefix is the one,
+	// or else the first one with a prefix.
+	want := map[string]string{}
+	plain := map[string]bool{}
+	for _, a := range attrs {
+		local := a[0][strings.LastIndexByte(a[0], ':')+1:]
+		_, seen := want[local]
+		if isPlain := local == a[0]; !seen || (isPlain && !plain[local]) {
+			want[local] = a[1]
+			plain[local] = plain[local] || isPlain
+		}
+	}
+	for local, value := range want {
+		got := s.attr(local)
+		if got == nil {
+			t.Fatalf("%q has no attribute %q, want %q", doc, local, value)
+		}
+		// encoding/xml decodes references and normalises line ends, which the
+		// scanner leaves to the caller.
+		if bytes.IndexByte(got, '&') >= 0 {
+			continue
+		}
+		normal := strings.ReplaceAll(strings.ReplaceAll(string(got), "\r\n", "\n"), "\r", "\n")
+		if normal != value {
+			t.Fatalf("attribute %q of %q = %q, want %q", local, doc, normal, value)
+		}
+	}
+	if s.attr("absent") != nil {
+		t.Fatalf("%q has an attribute named absent", doc)
+	}
+	return true
+}
+
+// startTagSeeds are tags that encoding/xml accepts and tags that it rejects.
+var startTagSeeds = []string{
+	`<e>`, `<e/>`, `<e a="1">`, `<e a='1'/>`, "<e\ta = '1'\n\tb=\"2\"\r\n>", `<e ns:a="1" a="2" x:b=''>`,
+	`<e a="x>y" b='"'/>`, `<e a='/>' >`, `<e a="1"b="2">`, `<e a=1>`, `<e a>`, `<e a="1`, `<e a="1><f b="2">`,
+	`<e :a="1" a:="2" _b-c.d="3">`, `<e a="1" a="2">`, `<e></e>`, `<e a="1"></e>`, "<e a=\"1\r\n2\r3\">",
+	`<e a="&amp;">`, `<e / >`, `<e a = >`, "<e\n        a='1'\n                b='2'\n    >", `<e         >`,
+	`<e a="1"        `, `<e        `,
+}
+
+func TestScanAttrsMatchEncodingXML(t *testing.T) {
+	for _, doc := range startTagSeeds {
+		checkStartTag(t, doc)
+	}
+
+	// Indentation is skipped eight spaces at a time, so the runs of spaces
+	// are of lengths around that.
+	spaces := []string{" ", " ", " ", "  ", "\t", "\n", "\r\n", "\n    ", "\t\t\t\t\t\t\t\t\t"}
+	for _, n := range []int{7, 8, 9, 15, 16, 17, 32} {
+		spaces = append(spaces, strings.Repeat(" ", n), "\n"+strings.Repeat(" ", n))
+	}
+	names := []string{"a", "b", "id", "ns:a", "x:id", "type", "_b-c.d", "xmlns:ns"}
+	junk := []string{"/", `"`, "'", "<", "=", "a", "1", " ", ">"}
+	values := []string{"", "1", "a b", "x>y", "/>", "=", "it's", `say "hi"`, "a\nb", ">", "'", `"`, "<"}
+	rng := rand.New(rand.NewSource(3))
+	pick := func(from []string) string { return from[rng.Intn(len(from))] }
+
+	accepted := 0
+	const total = 200_000
+	for range total {
+		var doc strings.Builder
+		doc.WriteString("<e")
+		for n := rng.Intn(6); n > 0; n-- {
+			if rng.Intn(20) == 0 {
+				doc.WriteString(pick(junk))
+			}
+			doc.WriteString(pick(spaces))
+			doc.WriteString(pick(names))
+			if rng.Intn(5) == 0 {
+				doc.WriteString(pick(spaces))
+			}
+			doc.WriteString("=")
+			if rng.Intn(5) == 0 {
+				doc.WriteString(pick(spaces))
+			}
+			quote := pick([]string{`"`, `"`, "'"})
+			doc.WriteString(quote + pick(values) + quote)
+		}
+		if rng.Intn(4) == 0 {
+			doc.WriteString(pick(spaces))
+		}
+		doc.WriteString(pick([]string{">", ">", "/>", "> <f g='h'>", ""}))
+		if checkStartTag(t, doc.String()) {
+			accepted++
+		}
+	}
+	// Both kinds of tags must be common for the comparison to say anything.
+	if accepted < total/4 || accepted > total*3/4 {
+		t.Errorf("encoding/xml accepted %d of %d tags, want between a quarter and three quarters", accepted, total)
+	}
+}
+
+func FuzzScanAttrsMatchEncodingXML(f *testing.F) {
+	for _, doc := range startTagSeeds {
+		f.Add(strings.TrimPrefix(doc, "<e"))
+	}
+	f.Fuzz(func(t *testing.T, rest string) {
+		checkStartTag(t, "<e"+rest)
+	})
+}
+
+func TestScanReadsSingleQuotedAttributesOfSamples(t *testing.T) {
+	is := is.New(t)
+	doc, err := os.ReadFile("sample-vmap/testVast.xml")
+	is.NoErr(err)
+	vast, err := DecodeVastScan(doc)
+	is.NoErr(err)
+	is.Equal(vast.Ad[0].InLine.Extensions, []Extension{{
+		ExtensionType: "FreeWheel",
+		CreativeParameters: []CreativeParameter{{
+			CreativeId: "132285420", Name: "AdType", CreativeParameterType: "Linear", Value: "bumper",
+		}},
+	}})
+
+	// Both decoders read the same attributes from the samples.
+	decoded, err := DecodeVast(doc)
+	is.NoErr(err)
+	is.Equal(vast.Ad[0].InLine.Extensions, decoded.Ad[0].InLine.Extensions)
+
+	doc, err = os.ReadFile("sample-vmap/testVmap.xml")
+	is.NoErr(err)
+	scanned, err := DecodeVmapScan(doc)
+	is.NoErr(err)
+	tokens, err := DecodeVmap(doc)
+	is.NoErr(err)
+	extensions := 0
+	for i, adBreak := range scanned.AdBreaks {
+		for j, ad := range adBreak.AdSource.VASTData.VAST.Ad {
+			want := tokens.AdBreaks[i].AdSource.VASTData.VAST.Ad[j].InLine.Extensions
+			is.Equal(ad.InLine.Extensions, want)
+			extensions += len(want)
+		}
+	}
+	is.True(extensions > 0) // the sample has extensions to compare
 }
 
 func TestScanDurationWithEntities(t *testing.T) {
