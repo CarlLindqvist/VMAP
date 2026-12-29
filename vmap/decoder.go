@@ -22,14 +22,11 @@ func DecodeVast(input []byte) (VAST, error) {
 			break
 		}
 		if err != nil {
-			panic(err)
+			return vast, err
 		}
 		switch string(token.Name.Local) {
 		case "VAST":
 			found = true
-			if token.SelfClosing {
-				break
-			}
 			// Reuse Token object in the sync.Pool since we only use it temporarily.
 			se := xmltokenizer.GetToken().Copy(token)
 			err = vast.UnmarshalToken(tok, se)
@@ -60,7 +57,7 @@ func DecodeVmap(input []byte) (VMAP, error) {
 			break
 		}
 		if err != nil {
-			panic(err)
+			return vmap, err
 		}
 		switch string(token.Name.Local) {
 		case "VMAP":
@@ -116,6 +113,11 @@ func (adBreak *AdBreak) UnmarshalToken(tok *xmltokenizer.Tokenizer, se *xmltoken
 		}
 	}
 
+	// A self-closing tag has no content: what follows it is not its own.
+	if se.SelfClosing {
+		return nil
+	}
+
 	for {
 		token, err := tok.Token()
 		if err != nil {
@@ -130,10 +132,6 @@ func (adBreak *AdBreak) UnmarshalToken(tok *xmltokenizer.Tokenizer, se *xmltoken
 		switch string(token.Name.Local) {
 		case "VAST":
 			var vast VAST
-			if token.SelfClosing {
-				adBreak.AdSource.VASTData.VAST = &VAST{}
-				break
-			}
 			// Reuse Token object in the sync.Pool since we only use it temporarily.
 			se := xmltokenizer.GetToken().Copy(token)
 			err = vast.UnmarshalToken(tok, se)
@@ -171,6 +169,11 @@ func (vast *VAST) UnmarshalToken(tok *xmltokenizer.Tokenizer, se *xmltokenizer.T
 		case "version":
 			vast.Version = string(attr.Value)
 		}
+	}
+
+	// A self-closing tag has no content: what follows it is not its own.
+	if se.SelfClosing {
+		return nil
 	}
 
 	for {
@@ -213,6 +216,12 @@ func (ad *Ad) UnmarshalToken(tok *xmltokenizer.Tokenizer, se *xmltokenizer.Token
 			ad.Id = string(attr.Value)
 		}
 	}
+
+	// A self-closing tag has no content: what follows it is not its own.
+	if se.SelfClosing {
+		return nil
+	}
+
 	for {
 		token, err := tok.Token()
 		if err != nil {
@@ -240,6 +249,11 @@ func (ad *Ad) UnmarshalToken(tok *xmltokenizer.Tokenizer, se *xmltokenizer.Token
 }
 
 func (inline *InLine) UnmarshalToken(tok *xmltokenizer.Tokenizer, se *xmltokenizer.Token) error {
+	// A self-closing tag has no content: what follows it is not its own.
+	if se.SelfClosing {
+		return nil
+	}
+
 	for {
 		token, err := tok.Token()
 		if err != nil {
@@ -322,6 +336,11 @@ func (c *Creative) UnmarshalToken(tok *xmltokenizer.Tokenizer, se *xmltokenizer.
 		case "sequence":
 			//TODO
 		}
+	}
+
+	// A self-closing tag has no content: what follows it is not its own.
+	if se.SelfClosing {
+		return nil
 	}
 
 	for {
@@ -464,6 +483,12 @@ func (ext *Extension) UnmarshalToken(tok *xmltokenizer.Tokenizer, se *xmltokeniz
 			ext.ExtensionType = string(attr.Value)
 		}
 	}
+
+	// A self-closing tag has no content: what follows it is not its own.
+	if se.SelfClosing {
+		return nil
+	}
+
 	for {
 		token, err := tok.Token()
 		if err != nil {
