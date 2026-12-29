@@ -2,8 +2,10 @@ package vmap
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"io"
+	"math/bits"
 	"strconv"
 	"unicode"
 	"unicode/utf8"
@@ -556,29 +558,66 @@ func xmlStringToString(input []byte) []byte {
 // dst can be the start of the array that holds text: what is written never
 // gets ahead of what is read, as no reference is shorter than its character.
 func appendDecoded(dst, text []byte) []byte {
-	for {
+next:
+	for len(text) > 0 {
+		// The references in a URL are close together, so the first 32 bytes
+		// after one are searched and copied eight at a time. The calls below
+		// take longer to start, and pay off when the next one is further away.
+		for range 4 {
+			if len(text) < 8 || cap(dst)-len(dst) < 8 {
+				break
+			}
+			word := binary.LittleEndian.Uint64(text)
+			end := len(dst)
+			room := dst[end : end+8]
+			amps := bytesEqual(word, '&')
+			if amps == 0 {
+				binary.LittleEndian.PutUint64(room, word)
+				dst, text = dst[:end+8], text[8:]
+				continue
+			}
+
+			// Only the bytes before the '&' are written. The others are put
+			// back as they were: they can be text that is not read yet.
+			n := bits.TrailingZeros64(amps) / 8
+			after := ^uint64(0) << (8 * n)
+			binary.LittleEndian.PutUint64(room, word&^after|binary.LittleEndian.Uint64(room)&after)
+			dst, text = appendReference(dst[:end+n], text[n:])
+			continue next
+		}
 		amp := bytes.IndexByte(text, '&')
 		if amp < 0 {
 			return append(dst, text...)
 		}
-		dst = append(dst, text[:amp]...)
-		text = text[amp:]
-
-		// "&amp;" is by far the most common reference in URLs, so it is read
-		// here, without a call.
-		if len(text) >= 5 && text[1] == 'a' && text[2] == 'm' && text[3] == 'p' && text[4] == ';' {
-			dst = append(dst, '&')
-			text = text[5:]
-			continue
-		}
-		r, n := reference(text)
-		dst = utf8.AppendRune(dst, r)
-		text = text[n:]
+		dst, text = appendReference(append(dst, text[:amp]...), text[amp:])
 	}
+	return dst
+}
+
+// bytesEqual returns a word whose lowest set bit is the highest bit of the
+// first byte of word that is c, or 0 if none is. Bits above that one can be
+// set for bytes that are not c.
+func bytesEqual(word uint64, c byte) uint64 {
+	const ones, highBits = 0x0101010101010101, 0x8080808080808080
+	diff := word ^ ones*uint64(c)
+	return (diff - ones) &^ diff & highBits
+}
+
+// appendReference appends the character of the reference that text starts
+// with to dst, and returns dst and the text after the reference. text[0] is
+// '&'.
+func appendReference(dst, text []byte) (decoded, rest []byte) {
+	// "&amp;" is by far the most common reference in URLs, so it is read
+	// here, without a call.
+	if len(text) >= 5 && string(text[1:5]) == "amp;" {
+		return append(dst, '&'), text[5:]
+	}
+	r, n := reference(text)
+	return utf8.AppendRune(dst, r), text[n:]
 }
 
 // reference reads the reference that b starts with, for every reference but
-// "&amp;", which appendDecoded reads itself. b[0] is '&'. It returns the
+// "&amp;", which appendReference reads itself. b[0] is '&'. It returns the
 // character and the length of the reference, or '&' and 1 if b does not
 // start with a reference: the '&' is then text.
 func reference(b []byte) (r rune, n int) {

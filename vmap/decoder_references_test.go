@@ -215,6 +215,27 @@ func TestDecodeReferences(t *testing.T) {
 	}
 }
 
+// TestDecodeReferencesAtEveryDistance puts two references at every distance
+// from each other and from the ends of the text that matters for reading
+// eight bytes at a time.
+func TestDecodeReferencesAtEveryDistance(t *testing.T) {
+	const letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	for _, c := range []struct{ ref, want string }{{"&amp;", "&"}, {"&#x20AC;", "€"}, {"&", "&"}} {
+		for before := range 18 {
+			for between := range 42 {
+				for after := range 18 {
+					first, rest := letters[:before], letters[before:]
+					second, third := rest[:between], letters[:after]
+					checkDecoded(t, first+c.ref+second+c.ref+third, first+c.want+second+c.want+third)
+				}
+			}
+		}
+		if t.Failed() {
+			t.Fatalf("stopped after the reference %q", c.ref)
+		}
+	}
+}
+
 // referenceParts are what randomReferenceText puts together: all that a
 // reference is made of, and what is close to it.
 var referenceParts = []string{
